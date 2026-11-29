@@ -391,24 +391,57 @@ where
     F: Fn(&mut [u8]) -> Result<usize, ClientError> + ?Sized,
 {
     let seqno = backend.next_sequence_number();
-    let (storage, interface) = backend.parts();
+    let (storage, io) = backend.parts();
     let StorageView { rqst_buf, resp_buf } = storage.buffers();
 
-    // SERIALIZE OUTGOING...
+    // Only the body is written here, so that this is the only part that's
+    // monomorphized for each method.
+    let Some(body_buf) = rqst_buf.get_mut(HEADER_LEN..) else {
+        return Err(ClientError::RequestHeaderSerialize(HeaderError::BufferTooShort).into());
+    };
+    let body_len = write_body(body_buf)?;
     let hedr_rqst = Header {
         op: Operation::Request,
         version: version.to_u8(),
         seqno,
         key,
     };
-    let remain = hedr_rqst
+    exchange_frame(
+        io,
+        version,
+        &hedr_rqst,
+        rqst_buf,
+        body_len,
+        resp_buf,
+        max_resp_frame,
+    )
+}
+
+/// Writes the request header in front of a body of `body_len` bytes, sends the
+/// frame, and checks the response header.
+///
+/// This is generic only over the [`Io`], not the [`Backend`], method, or
+/// [`Storage`], so one copy is shared by every method (and interface) of a
+/// client using the same `Io` type.
+fn exchange_frame<'resp, I>(
+    io: &mut I,
+    version: WireVersion,
+    hedr_rqst: &Header,
+    rqst_buf: &mut [u8],
+    body_len: usize,
+    resp_buf: &'resp mut [u8],
+    max_resp_frame: Option<usize>,
+) -> Result<RawResponse<'resp>, ClientIoError<I::Error>>
+where
+    I: Io + ?Sized,
+{
+    hedr_rqst
         .write_to(rqst_buf)
         .map_err(ClientError::RequestHeaderSerialize)?;
-    let body_len = write_body(remain)?;
     let used = &rqst_buf[..HEADER_LEN + body_len];
 
     // Exchange...
-    let recvd = interface
+    let recvd = io
         .send_then_receive_raw_frames_hinted(used, resp_buf, max_resp_frame)
         .map_err(ClientIoError::Io)?;
 
