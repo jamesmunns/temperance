@@ -22,10 +22,27 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 postcard.workspace = true
-postcard-schema-ng.workspace = true
+postcard-schema.workspace = true
 serde = { version = "1.0.229", default-features = false, features = ["derive"] }
 thiserror.workspace = true
 
 [features]
-std = ["postcard-schema-ng/use-std", "thiserror/std"]
+std = ["postcard-schema/std", "thiserror/std"]
 default = ["std"]
+# Let clients talk to servers that speak `WireVersion::V1`
+legacy-keys = ["postcard-schema/legacy-key-v2"]
+
+[dev-dependencies]
+# The last release before wire version 2, speaks `WireVersion::V1`
+nprpc = "=2.1.1"
+# The schema crate `nprpc` uses, for types that are hashed with it
+postcard-schema-ng = { version = "0.4", features = ["derive", "use-std"] }
+
+# These tests decode into owned `std` types, or run `nprpc` servers
+[[test]]
+name = "flat"
+required-features = ["std"]
+
+[[test]]
+name = "wire_versions"
+required-features = ["std"]

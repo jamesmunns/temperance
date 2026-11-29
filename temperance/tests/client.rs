@@ -1,6 +1,6 @@
 //! Tests for how the client handles the frames it receives
 
-use postcard_schema_ng::key::Key;
+use postcard_schema::key::Key;
 
 use serde::Serialize;
 use temperance::interface;
@@ -8,7 +8,7 @@ use temperance::{
     ClientError, ClientIoError, autobuffer,
     interface::Method,
     io::client::{Backend, Io},
-    wire::{HEADER_LEN, Header, HeaderError, Operation, WIRE_VERSION, WireError},
+    wire::{HEADER_LEN, Header, HeaderError, Operation, WIRE_VERSION, WireError, WireVersion},
 };
 
 interface! {
@@ -197,14 +197,91 @@ fn bad_header() {
     );
 }
 
+/// Rewrites the version byte of a frame
+fn with_version(mut reply: Vec<u8>, version: u8) -> Vec<u8> {
+    reply[0] = version;
+    reply
+}
+
 #[test]
-fn version_mismatch() {
-    let mut reply = frame(Operation::Response, 42, DOUBLE, &42u32);
-    reply[0] = WIRE_VERSION + 1;
-    assert_eq!(
-        call(reply),
-        Err(ClientIoError::Client(ClientError::ResponseVersionMismatch))
-    );
+fn garbage_version_byte() {
+    // An unknown version byte is an unreadable header, not a mismatch claim
+    for v in [0, 3, 0xFF] {
+        let reply = with_version(frame(Operation::Response, 42, DOUBLE, &42u32), v);
+        assert_eq!(
+            call(reply),
+            Err(ClientIoError::Client(
+                ClientError::ResponseHeaderDeserialize(HeaderError::UnsupportedVersion(v))
+            ))
+        );
+    }
+}
+
+/// A well-formed version mismatch reply from `V1`, with parts to break
+fn v1_mismatch(op: Operation, seqno: u16, key: Key, body: &[u8]) -> Vec<u8> {
+    let mut out = frame(op, seqno, key, &());
+    out[0] = 1;
+    out.extend_from_slice(body);
+    out
+}
+
+fn werr(e: &WireError) -> Vec<u8> {
+    postcard::to_slice(e, &mut [0u8; 8]).unwrap().to_vec()
+}
+
+fn mismatch_body() -> Vec<u8> {
+    werr(&WireError::SERVER_VERSION_MISMATCH)
+}
+
+fn unexpected_v1() -> Result<u32, ClientIoError<()>> {
+    Err(ClientIoError::Client(
+        ClientError::ResponseUnexpectedVersion(WireVersion::V1),
+    ))
+}
+
+#[test]
+fn confirmed_version_mismatch() {
+    let mismatch = Err(ClientIoError::Client(ClientError::ServerVersionMismatch(
+        WireVersion::V1,
+    )));
+    for seqno in [42, 0] {
+        let reply = v1_mismatch(
+            Operation::ErrorResponse,
+            seqno,
+            WireError::KEY_V1,
+            &mismatch_body(),
+        );
+        assert_eq!(call(reply), mismatch);
+    }
+}
+
+#[test]
+fn unconfirmed_version_mismatch() {
+    let body = mismatch_body();
+    // Wrong seqno
+    let r = v1_mismatch(Operation::ErrorResponse, 7, WireError::KEY_V1, &body);
+    assert_eq!(call(r), unexpected_v1());
+    // Wrong key: a method key, or the other version's error key
+    let r = v1_mismatch(Operation::ErrorResponse, 42, DOUBLE, &body);
+    assert_eq!(call(r), unexpected_v1());
+    let r = v1_mismatch(Operation::ErrorResponse, 42, WireError::KEY, &body);
+    assert_eq!(call(r), unexpected_v1());
+    // Wrong body
+    let wrong = werr(&WireError::SERVER_UNKNOWN_METHOD);
+    let r = v1_mismatch(Operation::ErrorResponse, 42, WireError::KEY_V1, &wrong);
+    assert_eq!(call(r), unexpected_v1());
+    let r = v1_mismatch(Operation::ErrorResponse, 42, WireError::KEY_V1, &[]);
+    assert_eq!(call(r), unexpected_v1());
+    // Trailing bytes
+    let mut long = body.clone();
+    long.push(0);
+    let r = v1_mismatch(Operation::ErrorResponse, 42, WireError::KEY_V1, &long);
+    assert_eq!(call(r), unexpected_v1());
+    // Wrong operation
+    for op in [Operation::Response, Operation::Request] {
+        let r = v1_mismatch(op, 42, WireError::KEY_V1, &body);
+        assert_eq!(call(r), unexpected_v1());
+    }
 }
 
 #[test]
@@ -245,7 +322,7 @@ fn raw_request_too_large() {
     assert_eq!(
         backend.send_then_receive_raw(DOUBLE, &[0; 64]),
         Err(ClientIoError::Client(ClientError::RequestSerialize(
-            postcard::Error::SerializeBufferFull
+            postcard::SerializerError::PushError(postcard::BufferFull)
         )))
     );
 }

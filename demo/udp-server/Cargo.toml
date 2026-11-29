@@ -8,4 +8,4 @@ udp-api.path = "../udp-api"
 temperance.path = "../../temperance"
 temperance-udp.path = "../../temperance-udp"
 postcard.workspace = true
-postcard-schema-ng.workspace = true
+postcard-schema.workspace = true

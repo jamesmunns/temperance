@@ -37,13 +37,13 @@ pub enum ServerError {
     #[error(
         "received a frame and deserialized the header, but failed to deserialize the request body"
     )]
-    RequestBodyDeserialize(#[source] postcard::Error),
+    RequestBodyDeserialize(#[source] crate::DeError),
     #[error("deserialized the request body, but the frame contained extra bytes after it")]
     RequestBodyTrailingBytes,
     #[error("failed to serialize the header of a response")]
     ResponseHeaderSerialize(#[source] HeaderError),
     #[error("failed to serialize a response after processing a request")]
-    ResponseSerialize(#[source] postcard::Error),
+    ResponseSerialize(#[source] crate::SerError),
 }
 
 /// Error with the server

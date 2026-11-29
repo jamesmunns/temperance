@@ -16,6 +16,10 @@ documentation = "https://docs.rs/temperance-udp/"
 [dependencies]
 temperance = { version = "2.1.0", path = "../temperance", features = ["std"] }
 
+[features]
+# See `temperance`'s `legacy-keys`
+legacy-keys = ["temperance/legacy-keys"]
+
 [dev-dependencies]
-postcard-schema-ng.workspace = true
+postcard-schema.workspace = true
 serde = { version = "1.0.229", default-features = false, features = ["derive"] }

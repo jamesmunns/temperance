@@ -238,15 +238,21 @@ pub mod interface;
 pub mod io;
 pub mod wire;
 
+/// Error from serializing a value into a fixed-size buffer
+pub type SerError = postcard::SerializerError<postcard::BufferFull, core::convert::Infallible>;
+
+/// Error from deserializing a value from a byte slice
+pub type DeError = postcard::DeserializerError<postcard::UnexpectedEnd, core::convert::Infallible>;
+
 pub use io::client::{ClientError, ClientIoError};
 pub use io::server::{Served, ServerError, ServerIoError};
 
 /// Not covered by semver, re-exported items for external macros
 #[doc(hidden)]
 pub mod __private {
-    pub use postcard_schema_ng::Schema;
-    pub use postcard_schema_ng::key::Key;
-    pub use postcard_schema_ng::schema::DataModelType;
+    pub use postcard_schema::Schema;
+    pub use postcard_schema::key::Key;
+    pub use postcard_schema::schema::DataModelType;
     pub use serde::{Deserialize, Serialize};
 
     pub use crate::macro_support::*;

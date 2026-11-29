@@ -1,6 +1,6 @@
 //! Tests for the response-length hint passed to client `Io` implementations
 
-use postcard_schema_ng::key::Key;
+use postcard_schema::key::Key;
 
 use temperance::interface;
 use temperance::{
@@ -17,11 +17,20 @@ interface! {
         fn small(u8) -> u8;
         fn word(u8) -> u32;
         fn unit(u8) -> ();
+    }
+}
+
+// An unbounded response needs `alloc` types, so needs `std` here
+#[cfg(feature = "std")]
+interface! {
+    mod hinted_unbounded {
         fn unbounded(u8) -> String;
     }
 }
 
 use hinted::Client as _;
+#[cfg(feature = "std")]
+use hinted_unbounded::Client as _;
 
 const BUF_LEN: usize = 64;
 
@@ -133,8 +142,11 @@ fn typed_calls_pass_the_method_max() {
     assert!(matches!(b.unit(&0), Err(ClientIoError::Io(()))));
     assert_eq!(b.io.hint, Some(Some(HEADER_LEN + 1)));
 
-    assert!(matches!(b.unbounded(&0), Err(ClientIoError::Io(()))));
-    assert_eq!(b.io.hint, Some(None));
+    #[cfg(feature = "std")]
+    {
+        assert!(matches!(b.unbounded(&0), Err(ClientIoError::Io(()))));
+        assert_eq!(b.io.hint, Some(None));
+    }
 
     // The hint never shrinks the buffer itself
     assert_eq!(b.io.incoming_len, Some(BUF_LEN));

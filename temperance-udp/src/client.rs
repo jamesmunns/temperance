@@ -13,8 +13,9 @@ use std::{
 
 use temperance::io::{
     Storage,
-    client::{Backend, Io},
+    client::{Backend, Io, VersionSelect},
 };
+use temperance::wire::WireVersion;
 
 /// A UDP socket connected to a server, used as a client [`Io`].
 #[derive(Debug)]
@@ -64,6 +65,7 @@ pub struct UdpClient<S> {
     seqno: Wrapping<u16>,
     storage: S,
     socket: ConnectedUdpSocket,
+    version: VersionSelect,
 }
 
 impl<S: Storage> UdpClient<S> {
@@ -88,7 +90,24 @@ impl<S: Storage> UdpClient<S> {
             seqno: Wrapping(0),
             storage,
             socket: ConnectedUdpSocket::new(socket),
+            version: VersionSelect::Fixed(WireVersion::CURRENT),
         }
+    }
+
+    /// Sets which [`WireVersion`] requests are sent with. Defaults to
+    /// [`WireVersion::CURRENT`].
+    ///
+    /// Use [`VersionSelect::Auto`] (with the `legacy-keys` feature) to
+    /// also talk to servers that only speak [`WireVersion::V1`].
+    pub fn set_version_select(&mut self, version: VersionSelect) {
+        self.version = version;
+    }
+
+    /// The current [`VersionSelect`]. After a response from the server,
+    /// [`VersionSelect::Auto`] becomes [`VersionSelect::Fixed`] with the
+    /// server's version.
+    pub fn version(&self) -> VersionSelect {
+        self.version
     }
 
     /// Sets how long to wait for each response, or `None` to wait forever.
@@ -130,7 +149,12 @@ impl<S: Storage> Backend for UdpClient<S> {
             seqno: _,
             storage,
             socket,
+            version: _,
         } = self;
         (storage, socket)
+    }
+
+    fn version_select(&mut self) -> Option<&mut VersionSelect> {
+        Some(&mut self.version)
     }
 }

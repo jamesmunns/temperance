@@ -54,7 +54,7 @@
 ///         /// bounded max len of 3 elements, enough to convert the `u8` to
 ///         /// text. We can use the `'resp` lifetime to for borrowed responses.
 ///         #[cfg(not(feature = "std"))]
-///         fn to_string(u8) -> postcard_schema_ng::max_len::MaxLenStr<'resp, 3>;
+///         fn to_string(u8) -> postcard_schema::max_len::MaxLenStr<'resp, 3>;
 ///
 ///         /// On a hosted machine, we might not want to borrow our data, and
 ///         /// instead directly heap-allocate the response instead. Notice how
@@ -65,11 +65,11 @@
 ///         /// non-borrowed collections, and then use `std::vec::Vec<u32>` on
 ///         /// the hosted machine.
 ///         #[cfg(feature = "std")]
-///         fn to_string(u8) -> postcard_schema_ng::max_len::MaxLenString<3>;
+///         fn to_string(u8) -> postcard_schema::max_len::MaxLenString<3>;
 ///
 ///         /// We can also borrow from the incoming message to get a borrowed
 ///         /// str out of the request, using the `'rqst` lifetime.
-///         fn to_byte(postcard_schema_ng::max_len::MaxLenStr<'rqst, 3>) -> u8;
+///         fn to_byte(postcard_schema::max_len::MaxLenStr<'rqst, 3>) -> u8;
 ///     }
 /// }
 /// ```
@@ -146,6 +146,16 @@ macro_rules! interface {
                         <methods::$mthd as $crate::interface::Method>::KEY,
                     )*
                 ];
+
+                $crate::__assert_unique_v1!(
+                    $mod_name,
+                    [
+                        $(
+                            $(#[cfg($mthd_cfg)])?
+                            <methods::$mthd as $crate::interface::Method>::KEY_V1,
+                        )*
+                    ]
+                );
             }
 
             /// The `info` module contains metadata about the interface itself.
@@ -487,12 +497,15 @@ macro_rules! compose_interfaces {
     };
 }
 
-/// Defines a `static` containing a [`FlatInterface`] for a given interface
+/// Defines a `static` containing a flat form of a given interface
 ///
-/// A [`FlatInterface`] contains the names, keys, and schemas of all methods
-/// of the interface, de-duplicated, and contains no references. This makes it suitable for
-/// placing in a non-loaded (debug only) linker section, to be read out of the
-/// binary by a debugger. See the [`flat`] module for more details.
+/// The first form defines a [`FlatInterface`]: the names and schemas of all
+/// methods of the interface, de-duplicated, with no references. This makes it
+/// suitable for placing in a non-loaded (debug only) linker section, to be read
+/// out of the binary by a debugger. See the [`flat`] module for more details.
+///
+/// The second form defines the flat bytes: the postcard encoding of that
+/// [`FlatInterface`], as a `[u8; N]` with `N` inferred. It's written as `[u8; _]`.
 ///
 /// Attributes, such as `#[used]` or `#[unsafe(link_section = "...")]`, are
 /// applied to the `static`.
@@ -511,7 +524,12 @@ macro_rules! compose_interfaces {
 ///     static EXAMPLE_SCHEMA = example;
 /// }
 ///
+/// flat_interface! {
+///     static EXAMPLE_BYTES: [u8; _] = bytes(example);
+/// }
+///
 /// assert_eq!(EXAMPLE_SCHEMA.methods.len(), 1);
+/// assert_eq!(EXAMPLE_BYTES.len(), EXAMPLE_SCHEMA.encoded_len());
 /// ```
 ///
 /// [`FlatInterface`]: crate::flat::FlatInterface
@@ -522,39 +540,69 @@ macro_rules! flat_interface {
         $(#[$attr:meta])*
         $vis:vis static $name:ident = $($segment:ident)::+;
     ) => {
-        // Building a `FlatInterface` takes several const passes, and each
-        // const generic argument is evaluated separately. To only evaluate
-        // each pass once, the results are kept in associated consts of a
-        // helper struct. A braced struct is only in the type namespace, so it
-        // can share the static's name without conflicting with it.
+        $crate::__flat_interface_consts!($name, $($segment)::+);
+
+        $(#[$attr])*
+        $vis static $name: $crate::__flat_interface_type!($name) = $name::FLAT;
+    };
+    (
+        $(#[$attr:meta])*
+        $vis:vis static $name:ident: [u8; _] = bytes($($segment:ident)::+);
+    ) => {
+        $crate::__flat_interface_consts!($name, $($segment)::+);
+
+        $(#[$attr])*
+        $vis static $name: [u8; $name::FLAT.encoded_len()] = $name::FLAT.to_bytes();
+    };
+}
+
+/// The helper struct of [`flat_interface!`]
+///
+/// Building a `FlatInterface` takes several const passes, and each const
+/// generic argument is evaluated separately. To only evaluate each pass once,
+/// the results are kept in associated consts of a helper struct. A braced struct
+/// is only in the type namespace, so it can share the static's name without
+/// conflicting with it.
+///
+/// `impl_schema_table!` adds the table to the same struct, as
+/// `SCHEMA_TABLE` and `SCHEMA_INPUTS`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __flat_interface_consts {
+    ($name:ident, $($segment:ident)::+) => {
         #[doc(hidden)]
         #[allow(non_camel_case_types)]
         struct $name {}
 
         impl $name {
-            const SCRATCH: $crate::flat::FlatLengths = $crate::flat::flat_scratch(
-                $($segment)::+::info::NAME,
-                &$($segment)::+::info::INTERFACE_INFO,
+            const NAME: &'static str = $($segment)::+::info::NAME;
+            const INFO: $crate::interface::InterfaceInfo = $($segment)::+::info::INTERFACE_INFO;
+            const METHODS: usize = $name::INFO.methods.len();
+            const NAMES: usize = $crate::__private::flat_names_len($name::NAME, &$name::INFO);
+            const SCHEMAS: [&'static $crate::__private::DataModelType; 2 * $name::METHODS] =
+                $crate::__private::flat_schemas(&$name::INFO);
+            const FLAT: $crate::__flat_interface_type!($name) = $crate::flat::FlatInterface::new(
+                $name::NAME,
+                &$name::INFO,
+                &$name::SCHEMA_TABLE,
+                &$name::SCHEMA_INPUTS,
             );
-            const BUILT: $crate::flat::FlatScratch<
-                { $name::SCRATCH.methods },
-                { $name::SCRATCH.nodes },
-                { $name::SCRATCH.children },
-                { $name::SCRATCH.names },
-            > = $crate::flat::FlatScratch::new(
-                $($segment)::+::info::NAME,
-                &$($segment)::+::info::INTERFACE_INFO,
-            );
-            const LENS: $crate::flat::FlatLengths = $name::BUILT.lengths();
         }
 
-        $(#[$attr])*
-        $vis static $name: $crate::flat::FlatInterface<
-            { $name::LENS.methods },
-            { $name::LENS.nodes },
-            { $name::LENS.children },
-            { $name::LENS.names },
-        > = $crate::flat::FlatInterface::new(&$name::BUILT);
+        $crate::__private::impl_schema_table!($name, schemas = &$name::SCHEMAS);
+    };
+}
+
+/// The type of the `FlatInterface` in the helper struct of [`flat_interface!`]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __flat_interface_type {
+    ($name:ident) => {
+        $crate::flat::FlatInterface<
+            { $name::METHODS },
+            { $name::NAMES },
+            $crate::__private::schema_table_type!($name),
+        >
     };
 }
 
@@ -617,4 +665,33 @@ macro_rules! autobuffer {
             }
         }
     };
+}
+
+/// Asserts at compile time that an interface's [`WireVersion::V1`] keys are
+/// unique, with the `legacy-keys` feature. Does nothing without it.
+///
+/// A `legacy-keys` client could otherwise send a new method's v1 key to an old
+/// server that uses the same v1 key for a different method. This is a macro,
+/// rather than a function, so the `cfg` is checked against `temperance`'s
+/// features, not those of the crate using `interface!`.
+///
+/// [`WireVersion::V1`]: crate::wire::WireVersion::V1
+#[doc(hidden)]
+#[macro_export]
+#[cfg(feature = "legacy-keys")]
+macro_rules! __assert_unique_v1 {
+    ($name:ident, $keys:tt) => {
+        const _: () = assert!(
+            $crate::__private::assert_unique(&$keys),
+            concat!("V1 key collision in interface `", stringify!($name), "`"),
+        );
+    };
+}
+
+/// See the `legacy-keys` version
+#[doc(hidden)]
+#[macro_export]
+#[cfg(not(feature = "legacy-keys"))]
+macro_rules! __assert_unique_v1 {
+    ($name:ident, $keys:tt) => {};
 }
