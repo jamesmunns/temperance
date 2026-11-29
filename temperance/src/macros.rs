@@ -146,6 +146,16 @@ macro_rules! interface {
                         <methods::$mthd as $crate::interface::Method>::KEY,
                     )*
                 ];
+
+                $crate::__assert_unique_v1!(
+                    $mod_name,
+                    [
+                        $(
+                            $(#[cfg($mthd_cfg)])?
+                            <methods::$mthd as $crate::interface::Method>::KEY_V1,
+                        )*
+                    ]
+                );
             }
 
             /// The `info` module contains metadata about the interface itself.
@@ -655,4 +665,33 @@ macro_rules! autobuffer {
             }
         }
     };
+}
+
+/// Asserts at compile time that an interface's [`WireVersion::V1`] keys are
+/// unique, with the `legacy-keys` feature. Does nothing without it.
+///
+/// A `legacy-keys` client could otherwise send a new method's v1 key to an old
+/// server that uses the same v1 key for a different method. This is a macro,
+/// rather than a function, so the `cfg` is checked against `temperance`'s
+/// features, not those of the crate using `interface!`.
+///
+/// [`WireVersion::V1`]: crate::wire::WireVersion::V1
+#[doc(hidden)]
+#[macro_export]
+#[cfg(feature = "legacy-keys")]
+macro_rules! __assert_unique_v1 {
+    ($name:ident, $keys:tt) => {
+        const _: () = assert!(
+            $crate::__private::assert_unique(&$keys),
+            concat!("V1 key collision in interface `", stringify!($name), "`"),
+        );
+    };
+}
+
+/// See the `legacy-keys` version
+#[doc(hidden)]
+#[macro_export]
+#[cfg(not(feature = "legacy-keys"))]
+macro_rules! __assert_unique_v1 {
+    ($name:ident, $keys:tt) => {};
 }

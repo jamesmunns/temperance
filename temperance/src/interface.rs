@@ -3,6 +3,13 @@
 use postcard_schema::{Item, Key, Options, Schema, schema::DataModelType};
 use serde::{Deserialize, Serialize};
 
+/// The key options for [`Method::KEY`] and [`WireError::KEY`]
+///
+/// `max_len` is on, so changing the bound of a bounded type changes the key.
+///
+/// [`WireError::KEY`]: crate::wire::WireError::KEY
+pub const KEY_OPTIONS: Options = Options::DEFAULT.with_max_len(true);
+
 /// A trait containing the metadata of a given method of an method
 pub trait Method {
     type Request<'rqst>: Schema + Serialize + Deserialize<'rqst>;
@@ -10,8 +17,24 @@ pub trait Method {
 
     const NAME: &'static str;
 
-    // `max_len` is on, so changing the bound of a bounded type changes the key.
     const KEY: Key = Key::new(
+        &KEY_OPTIONS,
+        &[
+            Item::String(Self::NAME),
+            Item::Schema(<Self::Request<'static> as Schema>::SCHEMA),
+            Item::Schema(<Self::Response<'static> as Schema>::SCHEMA),
+        ],
+    );
+
+    /// The key used for this method by [`WireVersion::V1`] servers
+    ///
+    /// Computed like postcard-schema-ng 0.4's `hash_max_size` method key: the
+    /// path, request and response schemas, with `max_len` on. As an associated
+    /// const it's only evaluated where it's used.
+    ///
+    /// [`WireVersion::V1`]: crate::wire::WireVersion::V1
+    #[cfg(feature = "legacy-keys")]
+    const KEY_V1: Key = postcard_schema::legacy::key_v2::Flavor::PostcardSchemaNgV0_4.key(
         &Options::DEFAULT.with_max_len(true),
         &[
             Item::String(Self::NAME),

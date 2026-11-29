@@ -1,6 +1,6 @@
 //! Wire types
 
-use postcard_schema::{Item, Key, Options, Schema};
+use postcard_schema::{Item, Key, Schema};
 use serde::{Deserialize, Serialize};
 
 use crate::io::server::ServerError;
@@ -11,7 +11,44 @@ use crate::io::server::ServerError;
 ///   8-tuple), 11–13 bytes
 /// * 1: fixed [`HEADER_LEN`]-byte layout, see [`Header`]
 /// * 2: same layout, keys use the postcard-schema v3 hash
-pub const WIRE_VERSION: u8 = 2;
+pub const WIRE_VERSION: u8 = WireVersion::CURRENT.to_u8();
+
+/// A wire version that uses the [`HEADER_LEN`]-byte [`Header`] layout
+///
+/// Versions 1 and 2 only differ in how [`Key`]s are made. The version is part
+/// of the header so that peers that disagree on keys get a clear version
+/// mismatch, rather than an "unknown method".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WireVersion {
+    /// Keys made by postcard-schema-ng 0.4, as spoken by `nprpc` 2.x
+    V1,
+    /// Keys made by postcard-schema v3 keys
+    V2,
+}
+
+impl WireVersion {
+    /// The version servers speak, and clients speak by default
+    pub const CURRENT: Self = WireVersion::V2;
+
+    /// The byte used for this version in an encoded [`Header`]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            WireVersion::V1 => 1,
+            WireVersion::V2 => 2,
+        }
+    }
+
+    /// The version for a byte from an encoded [`Header`], or `None` if it
+    /// is not a version with the [`HEADER_LEN`]-byte layout.
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(WireVersion::V1),
+            2 => Some(WireVersion::V2),
+            _ => None,
+        }
+    }
+}
 
 /// Length of an encoded [`Header`]
 pub const HEADER_LEN: usize = 12;
@@ -106,6 +143,26 @@ impl Header {
             Some(&v) if v != WIRE_VERSION => return Err(HeaderError::UnsupportedVersion(v)),
             Some(_) => {}
         }
+        Self::read_fixed(buf)
+    }
+
+    /// Like [`Header::read_from`], but accepts any [`WireVersion`].
+    ///
+    /// Used by clients, which may speak an older version to an older server.
+    /// Callers must check the returned `version` themselves.
+    pub fn read_from_any(buf: &[u8]) -> Result<(Self, &[u8]), HeaderError> {
+        match buf.first() {
+            None => return Err(HeaderError::BufferTooShort),
+            Some(&v) if WireVersion::from_u8(v).is_none() => {
+                return Err(HeaderError::UnsupportedVersion(v));
+            }
+            Some(_) => {}
+        }
+        Self::read_fixed(buf)
+    }
+
+    /// Decodes the [`HEADER_LEN`]-byte layout, after the version is checked.
+    fn read_fixed(buf: &[u8]) -> Result<(Self, &[u8]), HeaderError> {
         let (h, rest) = buf
             .split_first_chunk::<HEADER_LEN>()
             .ok_or(HeaderError::BufferTooShort)?;
@@ -134,12 +191,28 @@ impl WireError {
     pub const SERVER_RESPOND_FAILED: Self = Self(15u8);
 
     pub const KEY: Key = Key::new(
-        &Options::DEFAULT.with_max_len(true),
+        &crate::interface::KEY_OPTIONS,
         &[
             Item::String("error"),
             Item::Schema(<Self as Schema>::SCHEMA),
         ],
     );
+
+    /// The key of error responses for [`WireVersion::V1`]
+    ///
+    /// A fixed value: `Key::for_path::<WireError>("error")` of
+    /// postcard-schema-ng 0.4, which used the default options. It is always
+    /// available, so a client can confirm a `V1` server's version mismatch
+    /// reply without the `legacy-keys` feature.
+    pub const KEY_V1: Key = Key::from_bytes([155, 78, 97, 158, 158, 77, 205, 58]);
+
+    /// The key of error responses for the given version
+    pub const fn key_for(version: WireVersion) -> Key {
+        match version {
+            WireVersion::V2 => Self::KEY,
+            WireVersion::V1 => Self::KEY_V1,
+        }
+    }
 }
 
 impl core::fmt::Display for WireError {
@@ -185,6 +258,20 @@ impl From<ServerError> for WireError {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// The literal `KEY_V1` is what postcard-schema-ng 0.4 computed
+    #[cfg(feature = "legacy-keys")]
+    #[test]
+    fn error_key_v1_is_computed_key() {
+        let computed = postcard_schema::legacy::key_v2::Flavor::PostcardSchemaNgV0_4.key(
+            &postcard_schema::Options::DEFAULT,
+            &[
+                Item::String("error"),
+                Item::Schema(<WireError as Schema>::SCHEMA),
+            ],
+        );
+        assert_eq!(WireError::KEY_V1, computed);
+    }
 
     #[test]
     fn header_layout() {

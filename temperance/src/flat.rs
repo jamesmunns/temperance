@@ -312,7 +312,7 @@ mod decode {
     //! Decoding flat interfaces into owned schemas
 
     use postcard_schema::{
-        Key, Options, Schema,
+        Key, Schema,
         key::OwnedItem,
         schema::OwnedDataModelType,
         table::{OwnedSchemaTable, RawOwnedSchemaTable, TableError, TableLimits},
@@ -517,13 +517,12 @@ mod decode {
                     .ok_or(DecodeError::NotARoot(node))
             };
 
-            let options = Options::DEFAULT.with_max_len(true);
             let mut methods = Vec::with_capacity(self.methods.len());
             for m in &self.methods {
                 let req = ty(m.rqst)?;
                 let resp = ty(m.resp)?;
                 let key = Key::new_owned(
-                    &options,
+                    &crate::interface::KEY_OPTIONS,
                     &[
                         OwnedItem::String(&m.name),
                         OwnedItem::Schema(req),
