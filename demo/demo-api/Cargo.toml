@@ -4,11 +4,14 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-temperance.path = "../../temperance"
+temperance = { path = "../../temperance", default-features = false }
 serde = { version = "1.0.229", default-features = false, features = ["derive"] }
 postcard-schema.workspace = true
 postcard.workspace = true
 
 [features]
 default = ["std"]
-std = ["postcard-schema/std"]
+std = [
+    "postcard-schema/std",
+    "temperance/std",
+]

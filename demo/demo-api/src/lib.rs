@@ -1,3 +1,5 @@
+#![cfg_attr(not(feature = "std"), no_std)]
+
 use postcard_schema::Schema;
 use serde::{Deserialize, Serialize};
 use temperance::{autobuffer, compose_interfaces, interface};
@@ -19,11 +21,9 @@ pub struct Fancy {
                    // 46 ✔️
 }
 
-#[cfg(not(feature = "std"))]
-type EightString<'a> = postcard_schema::max_len::MaxLenStr<'a, 8>;
-
+use postcard_schema::max_len::MaxLenStr;
 #[cfg(feature = "std")]
-use postcard_schema::max_len::{MaxLenStr, MaxLenString};
+use postcard_schema::max_len::MaxLenString;
 
 /////////////////////////////////////////////////////
 // Interface definitions
@@ -43,9 +43,17 @@ interface! {
         /// Beep
         fn mult_two(u32) -> u32;
         /// Boop
+        #[cfg(feature = "std")]
         fn to_stringa(u32) -> MaxLenString<8>;
+        /// Boop - when used on embedded
+        #[cfg(not(feature = "std"))]
+        fn to_stringa(u32) -> MaxLenStr<'resp, 8>;
         /// Bib
+        #[cfg(feature = "std")]
         fn to_stringb(MaxLenString<8>) -> u32;
+        /// Bib - when used on embedded
+        #[cfg(not(feature = "std"))]
+        fn to_stringb(MaxLenStr<'rqst, 8>) -> u32;
         /// Bim - when used on a desktop
         #[cfg(feature = "std")]
         fn billy(MaxLenString<8>) -> MaxLenString<8>;
@@ -53,7 +61,11 @@ interface! {
         #[cfg(not(feature = "std"))]
         fn billy(MaxLenStr<'rqst, 8>) -> MaxLenStr<'resp, 8>;
         /// Bap
+        #[cfg(feature = "std")]
         fn to_stringd(MaxLenString<8>) -> MaxLenString<8>;
+        /// Bap - when used on embedded
+        #[cfg(not(feature = "std"))]
+        fn to_stringd(MaxLenStr<'rqst, 8>) -> MaxLenStr<'resp, 8>;
         /// Swoop
         fn is_good(Fancy) -> bool;
         /// Scoop
@@ -77,6 +89,7 @@ compose_interfaces! {
 }
 
 // interface without auto-sizable buffers
+#[cfg(feature = "std")]
 interface! {
     mod unsizable {
         fn s2s(String) -> String;
@@ -136,8 +149,6 @@ impl two::Server for ServerImpl {
         rqst.body.is_multiple_of(2)
     }
 }
-
-#[cfg(feature = "std")]
 
 interface! {
     mod borrow {
