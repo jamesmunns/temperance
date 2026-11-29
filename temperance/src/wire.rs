@@ -1,6 +1,6 @@
 //! Wire types
 
-use postcard_schema_ng::{Schema, key::Key};
+use postcard_schema::{Item, Key, Options, Schema};
 use serde::{Deserialize, Serialize};
 
 use crate::io::server::ServerError;
@@ -10,7 +10,8 @@ use crate::io::server::ServerError;
 /// * 0: header serialized with serde/postcard (varint `seqno`, key as an
 ///   8-tuple), 11–13 bytes
 /// * 1: fixed [`HEADER_LEN`]-byte layout, see [`Header`]
-pub const WIRE_VERSION: u8 = 1;
+/// * 2: same layout, keys use the postcard-schema v3 hash
+pub const WIRE_VERSION: u8 = 2;
 
 /// Length of an encoded [`Header`]
 pub const HEADER_LEN: usize = 12;
@@ -132,7 +133,13 @@ impl WireError {
     pub const SERVER_BAD_BODY: Self = Self(14u8);
     pub const SERVER_RESPOND_FAILED: Self = Self(15u8);
 
-    pub const KEY: Key = Key::for_path::<Self>("error");
+    pub const KEY: Key = Key::new(
+        &Options::DEFAULT.with_max_len(true),
+        &[
+            Item::String("error"),
+            Item::Schema(<Self as Schema>::SCHEMA),
+        ],
+    );
 }
 
 impl core::fmt::Display for WireError {

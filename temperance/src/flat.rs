@@ -37,7 +37,7 @@
 //!
 //! [`flat_interface!`]: crate::flat_interface
 
-use postcard_schema_ng::schema::{Data, DataModelType, NamedField, Variant};
+use postcard_schema::schema::{Data, DataModelType, NamedField, Variant};
 
 use crate::interface::{InterfaceInfo, MethodInfo};
 
@@ -217,8 +217,6 @@ pub enum FlatNode {
     U32,
     U64,
     U128,
-    Usize,
-    Isize,
     F32,
     F64,
     Char,
@@ -252,7 +250,6 @@ pub enum FlatNode {
         name: NameRef,
         variants: Span,
     },
-    Schema,
     Variant {
         name: NameRef,
         data: u32,
@@ -446,8 +443,6 @@ impl<'a> Writer<'a> {
             DataModelType::U32 => FlatNode::U32,
             DataModelType::U64 => FlatNode::U64,
             DataModelType::U128 => FlatNode::U128,
-            DataModelType::Usize => FlatNode::Usize,
-            DataModelType::Isize => FlatNode::Isize,
             DataModelType::F32 => FlatNode::F32,
             DataModelType::F64 => FlatNode::F64,
             DataModelType::Char => FlatNode::Char,
@@ -491,7 +486,6 @@ impl<'a> Writer<'a> {
                     variants: self.pop_span_since(base),
                 }
             }
-            DataModelType::Schema => FlatNode::Schema,
         };
         self.intern_node(node)
     }
@@ -735,13 +729,10 @@ const fn nodes_eq(a: &FlatNode, b: &FlatNode) -> bool {
         (FlatNode::U32, FlatNode::U32) => true,
         (FlatNode::U64, FlatNode::U64) => true,
         (FlatNode::U128, FlatNode::U128) => true,
-        (FlatNode::Usize, FlatNode::Usize) => true,
-        (FlatNode::Isize, FlatNode::Isize) => true,
         (FlatNode::F32, FlatNode::F32) => true,
         (FlatNode::F64, FlatNode::F64) => true,
         (FlatNode::Char, FlatNode::Char) => true,
         (FlatNode::Unit, FlatNode::Unit) => true,
-        (FlatNode::Schema, FlatNode::Schema) => true,
         (FlatNode::DataUnit, FlatNode::DataUnit) => true,
         (FlatNode::String { max_len: max_len_a }, FlatNode::String { max_len: max_len_b }) => {
             opt_eq(max_len_a, max_len_b)
@@ -852,9 +843,9 @@ pub use decode::*;
 mod decode {
     //! Converting flattened interfaces back into owned schemas
 
-    use postcard_schema_ng::key::Key;
+    use postcard_schema::key::Key;
     // Re-exported, as these are part of the decoded output
-    pub use postcard_schema_ng::schema::owned::{
+    pub use postcard_schema::schema::{
         OwnedData, OwnedDataModelType, OwnedNamedField, OwnedVariant,
     };
 
@@ -1033,8 +1024,6 @@ mod decode {
                 FlatNode::U32 => T::U32,
                 FlatNode::U64 => T::U64,
                 FlatNode::U128 => T::U128,
-                FlatNode::Usize => T::Usize,
-                FlatNode::Isize => T::Isize,
                 FlatNode::F32 => T::F32,
                 FlatNode::F64 => T::F64,
                 FlatNode::Char => T::Char,
@@ -1070,7 +1059,6 @@ mod decode {
                         .map(|v| self.variant(v))
                         .collect::<Result<_, _>>()?,
                 },
-                FlatNode::Schema => T::Schema,
                 node @ (FlatNode::Variant { .. }
                 | FlatNode::Field { .. }
                 | FlatNode::DataUnit

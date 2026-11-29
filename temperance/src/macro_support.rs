@@ -2,7 +2,7 @@
 //!
 //! These are re-exported from `__private`, and are not covered by semver.
 
-use postcard_schema_ng::{Schema, key::Key, schema::DataModelType};
+use postcard_schema::{Schema, key::Key, schema::DataModelType};
 
 use crate::{
     Request, RequestRaw,

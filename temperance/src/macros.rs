@@ -54,7 +54,7 @@
 ///         /// bounded max len of 3 elements, enough to convert the `u8` to
 ///         /// text. We can use the `'resp` lifetime to for borrowed responses.
 ///         #[cfg(not(feature = "std"))]
-///         fn to_string(u8) -> postcard_schema_ng::max_len::MaxLenStr<'resp, 3>;
+///         fn to_string(u8) -> postcard_schema::max_len::MaxLenStr<'resp, 3>;
 ///
 ///         /// On a hosted machine, we might not want to borrow our data, and
 ///         /// instead directly heap-allocate the response instead. Notice how
@@ -65,11 +65,11 @@
 ///         /// non-borrowed collections, and then use `std::vec::Vec<u32>` on
 ///         /// the hosted machine.
 ///         #[cfg(feature = "std")]
-///         fn to_string(u8) -> postcard_schema_ng::max_len::MaxLenString<3>;
+///         fn to_string(u8) -> postcard_schema::max_len::MaxLenString<3>;
 ///
 ///         /// We can also borrow from the incoming message to get a borrowed
 ///         /// str out of the request, using the `'rqst` lifetime.
-///         fn to_byte(postcard_schema_ng::max_len::MaxLenStr<'rqst, 3>) -> u8;
+///         fn to_byte(postcard_schema::max_len::MaxLenStr<'rqst, 3>) -> u8;
 ///     }
 /// }
 /// ```

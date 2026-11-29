@@ -1,6 +1,6 @@
 use core::fmt::Debug;
 
-use postcard_schema_ng::{Schema, key::Key};
+use postcard_schema::{Schema, key::Key};
 
 use crate::{
     Response,
@@ -30,7 +30,7 @@ pub enum ClientError {
     #[error("failed to serialize the header of the request")]
     RequestHeaderSerialize(#[source] HeaderError),
     #[error("failed to serialize the request")]
-    RequestSerialize(#[source] postcard::Error),
+    RequestSerialize(#[source] crate::SerError),
     /// Received a response, but unable to deserialize a header from the
     /// (alleged) response.
     ///
@@ -39,7 +39,7 @@ pub enum ClientError {
     #[error("Received a response, but unable to deserialize a header from the (alleged) response")]
     ResponseHeaderDeserialize(#[source] HeaderError),
     #[error("Received a reasonable `Header`, but unable to deserialize the body of the request")]
-    ResponseBodyDeserialize(#[source] postcard::Error),
+    ResponseBodyDeserialize(#[source] crate::DeError),
     #[error("Deserialized the response body, but the frame contained extra bytes after it")]
     ResponseBodyTrailingBytes,
     #[error("The client and server disagreed on the protocol version")]
@@ -157,7 +157,7 @@ pub trait Backend {
         exchange(self, key, None, |buf| {
             buf.get_mut(..rqst_body.len())
                 .ok_or(ClientError::RequestSerialize(
-                    postcard::Error::SerializeBufferFull,
+                    postcard::SerializerError::PushError(postcard::BufferFull),
                 ))?
                 .copy_from_slice(rqst_body);
             Ok(rqst_body.len())

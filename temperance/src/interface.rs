@@ -1,25 +1,7 @@
 //! Interface and Interface Methods
 
-use postcard_schema_ng::{
-    Schema,
-    key::{
-        Key,
-        hash::{HashItem, HashOptions, fnv1a64::hasher},
-    },
-    schema::DataModelType,
-};
+use postcard_schema::{Item, Key, Options, Schema, schema::DataModelType};
 use serde::{Deserialize, Serialize};
-
-const fn method_hasher<T: Schema, U: Schema>(path: &str) -> Key {
-    let mut options = HashOptions::DEFAULT;
-    options.hash_max_size = true;
-    let items = [
-        HashItem::String(path),
-        HashItem::Schema(T::SCHEMA),
-        HashItem::Schema(U::SCHEMA),
-    ];
-    Key::from_bytes(hasher(&options, &items))
-}
 
 /// A trait containing the metadata of a given method of an method
 pub trait Method {
@@ -28,7 +10,15 @@ pub trait Method {
 
     const NAME: &'static str;
 
-    const KEY: Key = method_hasher::<Self::Request<'static>, Self::Response<'static>>(Self::NAME);
+    // `max_len` is on, so changing the bound of a bounded type changes the key.
+    const KEY: Key = Key::new(
+        &Options::DEFAULT.with_max_len(true),
+        &[
+            Item::String(Self::NAME),
+            Item::Schema(<Self::Request<'static> as Schema>::SCHEMA),
+            Item::Schema(<Self::Response<'static> as Schema>::SCHEMA),
+        ],
+    );
 
     const INFO: MethodInfo = MethodInfo {
         name: Self::NAME,

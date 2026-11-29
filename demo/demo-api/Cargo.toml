@@ -6,9 +6,9 @@ edition = "2024"
 [dependencies]
 temperance.path = "../../temperance"
 serde = { version = "1.0.229", default-features = false, features = ["derive"] }
-postcard-schema-ng.workspace = true
+postcard-schema.workspace = true
 postcard.workspace = true
 
 [features]
 default = ["std"]
-std = ["postcard-schema-ng/use-std"]
+std = ["postcard-schema/std"]

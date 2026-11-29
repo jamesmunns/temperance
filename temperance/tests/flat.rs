@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use postcard_schema_ng::{
+use postcard_schema::{
     Schema,
     max_len::{MaxLenStr, MaxLenString},
-    schema::owned::OwnedDataModelType,
+    schema::OwnedDataModelType,
 };
 use serde::{Deserialize, Serialize};
 

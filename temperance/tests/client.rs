@@ -1,6 +1,6 @@
 //! Tests for how the client handles the frames it receives
 
-use postcard_schema_ng::key::Key;
+use postcard_schema::key::Key;
 
 use serde::Serialize;
 use temperance::interface;
@@ -245,7 +245,7 @@ fn raw_request_too_large() {
     assert_eq!(
         backend.send_then_receive_raw(DOUBLE, &[0; 64]),
         Err(ClientIoError::Client(ClientError::RequestSerialize(
-            postcard::Error::SerializeBufferFull
+            postcard::SerializerError::PushError(postcard::BufferFull)
         )))
     );
 }

@@ -1,6 +1,6 @@
 //! Tests for what `serve_one` reports, and what it sends to the client
 
-use postcard_schema_ng::{key::Key, max_len::MaxLenStr};
+use postcard_schema::{key::Key, max_len::MaxLenStr};
 
 use serde::Serialize;
 use temperance::interface;

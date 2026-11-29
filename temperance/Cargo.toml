@@ -22,10 +22,15 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 postcard.workspace = true
-postcard-schema-ng.workspace = true
+postcard-schema.workspace = true
 serde = { version = "1.0.229", default-features = false, features = ["derive"] }
 thiserror.workspace = true
 
 [features]
-std = ["postcard-schema-ng/use-std", "thiserror/std"]
+std = ["postcard-schema/std", "thiserror/std"]
 default = ["std"]
+
+# These tests decode into owned `std` types
+[[test]]
+name = "flat"
+required-features = ["std"]

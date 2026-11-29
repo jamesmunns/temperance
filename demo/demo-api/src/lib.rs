@@ -1,4 +1,4 @@
-use postcard_schema_ng::Schema;
+use postcard_schema::Schema;
 use serde::{Deserialize, Serialize};
 use temperance::{autobuffer, compose_interfaces, interface};
 
@@ -20,10 +20,10 @@ pub struct Fancy {
 }
 
 #[cfg(not(feature = "std"))]
-type EightString<'a> = postcard_schema_ng::max_len::MaxLenStr<'a, 8>;
+type EightString<'a> = postcard_schema::max_len::MaxLenStr<'a, 8>;
 
 #[cfg(feature = "std")]
-use postcard_schema_ng::max_len::{MaxLenStr, MaxLenString};
+use postcard_schema::max_len::{MaxLenStr, MaxLenString};
 
 /////////////////////////////////////////////////////
 // Interface definitions

@@ -6,9 +6,9 @@ use temperance::{compose_interfaces, interface};
 // API types
 /////////////////////////////////////////////////////
 #[cfg(not(feature = "std"))]
-pub use postcard_schema_ng::max_len::MaxLenStr;
+pub use postcard_schema::max_len::MaxLenStr;
 #[cfg(feature = "std")]
-pub use postcard_schema_ng::max_len::MaxLenString;
+pub use postcard_schema::max_len::MaxLenString;
 
 /////////////////////////////////////////////////////
 // Interface definitions

@@ -1,4 +1,4 @@
-use postcard_schema_ng::max_len::MaxLenString;
+use postcard_schema::max_len::MaxLenString;
 use temperance::{Served, autobuffer};
 use temperance_udp::UdpServer;
 use udp_api::composite;

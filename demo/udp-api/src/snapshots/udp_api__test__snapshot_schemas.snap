@@ -12,13 +12,13 @@ InterfaceInfo {
     methods: [
         MethodInfo {
             name: "hello/loopback",
-            key: Key(15 159 180 17 123 11 255 126 ),
+            key: Key(cf924544bd947ebd),
             req_schema: U32,
             resp_schema: U32,
         },
         MethodInfo {
             name: "kv/set_name",
-            key: Key(42 224 91 106 138 210 76 96 ),
+            key: Key(e2a2f4dd1523e088),
             req_schema: String {
                 max_len: Some(
                     32,
@@ -28,7 +28,7 @@ InterfaceInfo {
         },
         MethodInfo {
             name: "kv/get_name",
-            key: Key(205 87 227 57 108 217 101 192 ),
+            key: Key(bcc38c7f70cfa8a4),
             req_schema: Unit,
             resp_schema: Option(
                 String {
