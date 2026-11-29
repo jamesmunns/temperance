@@ -19,6 +19,8 @@ pub struct StorageView<'a> {
 ///
 /// The same [`Storage`] trait is used for both [`client`s](crate::io::client)
 /// and [`server`s](crate::io::server).
+///
+/// Every call to [`Storage::buffers`] must return the same buffers.
 pub trait Storage {
     // TODO: do we want this to be postcard-core flavors?
     fn buffers(&mut self) -> StorageView<'_>;

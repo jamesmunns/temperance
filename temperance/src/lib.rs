@@ -106,7 +106,7 @@
 //!
 //! # struct WireIo;
 //! # struct WireStorage;
-//! # use temperance::io::server::{ServerIoError, RawIoFrame, ReceivedFrame};
+//! # use temperance::io::server::{ServerIoError, ReceivedFrame};
 //! # impl temperance::io::server::Io for WireIo {
 //! #     type Error = ();
 //! #     type Meta = ();
@@ -115,7 +115,7 @@
 //! #     {
 //! #         Err(temperance::io::server::ServerIoError::Io(()))
 //! #     }
-//! #     fn send_one_frame_raw(&mut self, _: RawIoFrame<'_, ()>)
+//! #     fn send_one_frame_raw(&mut self, _: (), _: &[u8])
 //! #         -> Result<(), ServerIoError<()>> { todo!() }
 //! # }
 //! # impl temperance::io::Storage for WireStorage {

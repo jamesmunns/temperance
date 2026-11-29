@@ -5,18 +5,8 @@ use core::{fmt::Debug, ops::ControlFlow};
 use crate::{
     RequestRaw,
     io::{Storage, StorageView},
-    wire::{HEADER_LEN, Header, HeaderError, Operation, WIRE_VERSION, WireError},
+    wire::{HEADER_LEN, Header, HeaderError, Operation, WireError, WireVersion},
 };
-
-/// This bundles any implementation-specific metadata, such as a peer address
-/// for UDP comms, with the raw frame (which contains a serialized header and
-/// body).
-pub struct RawIoFrame<'data, T> {
-    /// [`Io`] instance specific metadata, if any.
-    pub meta: T,
-    /// Raw serialized frame (header and body).
-    pub raw: &'data [u8],
-}
 
 /// A frame received by the [`Io`] implementation, at the start of the buffer
 /// given to [`Io::recv_one_frame_raw`]
@@ -93,47 +83,9 @@ pub trait Io {
     /// unmodified.
     fn send_one_frame_raw(
         &mut self,
-        outgoing: RawIoFrame<'_, Self::Meta>,
-    ) -> Result<(), ServerIoError<Self::Error>>;
-
-    /// Transmit an error response.
-    ///
-    /// We may or may not have a header, depending on whether decoding of the
-    /// incoming header was successful or not, and at what stage the error
-    /// occurred.
-    ///
-    /// The error response will have the `ErrorResponse` method type and the
-    /// `WireError::KEY`. If a header was decoded, the sequence number will be
-    /// copied from that header, otherwise `0`.
-    ///
-    /// The body of the response will be of type `WireError`, and serialized
-    /// into the `resp_buf`.
-    fn send_one_error(
-        &mut self,
         meta: Self::Meta,
-        hedr: Option<Header>,
-        err: WireError,
-        resp_buf: &mut [u8],
-    ) -> Result<(), ServerIoError<Self::Error>> {
-        let hedr = Header {
-            version: WIRE_VERSION,
-            op: Operation::ErrorResponse,
-            seqno: hedr.map(|h| h.seqno).unwrap_or(0),
-            key: WireError::KEY,
-        };
-
-        let remain = hedr
-            .write_to(resp_buf)
-            .map_err(ServerError::ResponseHeaderSerialize)?;
-        let body_len = postcard::to_slice(&err, remain)
-            .map_err(ServerError::ResponseSerialize)?
-            .len();
-        let used = &resp_buf[..HEADER_LEN + body_len];
-
-        let frame = RawIoFrame { meta, raw: used };
-
-        self.send_one_frame_raw(frame)
-    }
+        frame: &[u8],
+    ) -> Result<(), ServerIoError<Self::Error>>;
 }
 
 // TODO: "Backend" isn't a very meaningful name. Come up with a name that better
@@ -175,6 +127,41 @@ pub enum Served {
     Rejected(ServerError),
 }
 
+/// Transmits an error response to the client the request came from
+///
+/// We may or may not have a sequence number, depending on whether decoding of
+/// the incoming header was successful or not, and at what stage the error
+/// occurred.
+///
+/// The error response will have the `ErrorResponse` method type and the
+/// `WireError::KEY`. The sequence number is `seqno`, or `0` if it isn't
+/// known.
+///
+/// The body of the response will be of type `WireError`, and serialized
+/// into the `resp_buf`.
+fn send_error<I: Io + ?Sized>(
+    io: &mut I,
+    meta: I::Meta,
+    seqno: Option<u16>,
+    err: WireError,
+    resp_buf: &mut [u8],
+) -> Result<(), ServerIoError<I::Error>> {
+    let hedr = Header {
+        version: WireVersion::CURRENT,
+        op: Operation::ErrorResponse,
+        seqno: seqno.unwrap_or(0),
+        key: WireError::KEY,
+    };
+
+    let remain = hedr
+        .write_to(resp_buf)
+        .map_err(ServerError::ResponseHeaderSerialize)?;
+    let body_len = postcard::to_slice(&err, remain)
+        .map_err(ServerError::ResponseSerialize)?
+        .len();
+    io.send_one_frame_raw(meta, &resp_buf[..HEADER_LEN + body_len])
+}
+
 /// Serve a single response with the given server dispatcher function
 ///
 /// On success, [`Served`] is returned, reporting whether nothing, an error,
@@ -197,7 +184,7 @@ pub fn serve_one_with_dispatcher<B: Backend>(
 
     let Some(raw) = rqst_buf.get_mut(..len) else {
         let err = ServerError::RequestOutsideBuffer;
-        intfc.send_one_error(meta, None, (&err).into(), resp_buf)?;
+        send_error(intfc, meta, None, (&err).into(), resp_buf)?;
         return Ok(Served::Rejected(err));
     };
 
@@ -208,7 +195,7 @@ pub fn serve_one_with_dispatcher<B: Backend>(
                 HeaderError::UnsupportedVersion(_) => ServerError::RequestVersionMismatch,
                 e => ServerError::RequestHeaderDeserialize(e),
             };
-            intfc.send_one_error(meta, None, (&err).into(), resp_buf)?;
+            send_error(intfc, meta, None, (&err).into(), resp_buf)?;
             return Ok(Served::Rejected(err));
         }
     };
@@ -222,14 +209,11 @@ pub fn serve_one_with_dispatcher<B: Backend>(
 
     match res {
         Ok(outgoing) => {
-            intfc.send_one_frame_raw(RawIoFrame {
-                meta,
-                raw: outgoing,
-            })?;
+            intfc.send_one_frame_raw(meta, outgoing)?;
             Ok(Served::Responded)
         }
         Err(err) => {
-            intfc.send_one_error(meta, Some(hedr), (&err).into(), resp_buf)?;
+            send_error(intfc, meta, Some(hedr.seqno), (&err).into(), resp_buf)?;
             Ok(Served::Rejected(err))
         }
     }

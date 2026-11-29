@@ -7,8 +7,8 @@ use temperance::interface;
 use temperance::{
     Request, Served, ServerError, ServerIoError, autobuffer,
     interface::Method,
-    io::server::{Backend, Io, RawIoFrame, ReceivedFrame},
-    wire::{HEADER_LEN, Header, HeaderError, Operation, WIRE_VERSION, WireError},
+    io::server::{Backend, Io, ReceivedFrame},
+    wire::{HEADER_LEN, Header, HeaderError, Operation, WIRE_VERSION, WireError, WireVersion},
 };
 
 interface! {
@@ -63,12 +63,13 @@ impl Io for FakeIo {
 
     fn send_one_frame_raw(
         &mut self,
-        outgoing: RawIoFrame<'_, ()>,
+        _meta: (),
+        frame: &[u8],
     ) -> Result<(), ServerIoError<Self::Error>> {
         if self.fail_send {
             return Err(ServerIoError::Io("send failed"));
         }
-        self.outgoing.push(outgoing.raw.to_vec());
+        self.outgoing.push(frame.to_vec());
         Ok(())
     }
 }
@@ -89,9 +90,10 @@ impl Backend for TestBackend {
 
 type ServeResult = Result<Served, ServerIoError<&'static str>>;
 
+/// A frame with the given version byte, which may not be a `WireVersion`
 fn frame<T: Serialize>(op: Operation, version: u8, key: Key, body: &T) -> Vec<u8> {
     let hedr = Header {
-        version,
+        version: WireVersion::CURRENT,
         op,
         seqno: 42,
         key,
@@ -99,6 +101,7 @@ fn frame<T: Serialize>(op: Operation, version: u8, key: Key, body: &T) -> Vec<u8
     let mut buf = [0u8; 64];
     let mut out = Vec::new();
     let _remain = hedr.write_to(&mut buf).unwrap();
+    buf[0] = version;
     out.extend_from_slice(&buf[..HEADER_LEN]);
     out.extend_from_slice(postcard::to_slice(body, &mut buf).unwrap());
     out
@@ -224,7 +227,7 @@ fn wrong_operation() {
             res,
             Ok(Served::Rejected(ServerError::RequestWrongOperation))
         );
-        assert_error_frame(&sent, 42, WireError::SERVER_UNEXPECTED_METHOD);
+        assert_error_frame(&sent, 42, WireError::SERVER_UNEXPECTED_OPERATION);
     }
 }
 

@@ -86,7 +86,7 @@ impl Backend for TestBackend {
 
 fn frame<T: Serialize>(op: Operation, seqno: u16, key: Key, body: &T) -> Vec<u8> {
     let hedr = Header {
-        version: WIRE_VERSION,
+        version: WireVersion::CURRENT,
         op,
         seqno,
         key,

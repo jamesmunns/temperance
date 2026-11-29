@@ -1,12 +1,15 @@
 //! Tests for interfaces composed with `compose_interfaces!`, served in memory
 //! through `serve_one`
 
+mod common;
+
+use common::{Client, Reply, serve_frame};
 use postcard_schema::max_len::MaxLenStr;
 use temperance::{
-    ClientError, ClientIoError, Request, Served, ServerError, ServerIoError, autobuffer,
-    compose_interfaces, interface,
+    ClientError, ClientIoError, Request, Served, ServerError, autobuffer, compose_interfaces,
+    interface,
     interface::{InterfaceInfo, Method},
-    io::{client, server},
+    io::client::Backend,
     wire::WireError,
 };
 
@@ -63,121 +66,16 @@ impl second::Server for Impl {
     fn store(&mut self, _rqst: Request<[u8; 32]>) {}
 }
 
-/// Server I/O that receives one frame, and keeps the frame sent back
-struct OneFrame {
-    incoming: Option<Vec<u8>>,
-    outgoing: Option<Vec<u8>>,
-}
-
-impl server::Io for OneFrame {
-    type Meta = ();
-    type Error = ();
-
-    fn recv_one_frame_raw(
-        &mut self,
-        incoming: &mut [u8],
-    ) -> Result<Option<server::ReceivedFrame<()>>, ServerIoError<()>> {
-        let Some(frame) = self.incoming.take() else {
-            return Ok(None);
-        };
-        incoming[..frame.len()].copy_from_slice(&frame);
-        Ok(Some(server::ReceivedFrame {
-            meta: (),
-            len: frame.len(),
-        }))
-    }
-
-    fn send_one_frame_raw(
-        &mut self,
-        outgoing: server::RawIoFrame<'_, ()>,
-    ) -> Result<(), ServerIoError<()>> {
-        self.outgoing = Some(outgoing.raw.to_vec());
-        Ok(())
-    }
-}
-
-struct ServerSide {
-    bufs: Bufs,
-    io: OneFrame,
-}
-
-impl server::Backend for ServerSide {
-    type Storage = Bufs;
-    type Io = OneFrame;
-
-    fn parts(&mut self) -> (&mut Bufs, &mut OneFrame) {
-        (&mut self.bufs, &mut self.io)
-    }
-}
-
-struct Loopback {
-    server: Impl,
-    served: Vec<Served>,
-}
-
-impl client::Io for Loopback {
-    type Error = ();
-
-    fn send_then_receive_raw_frames(
-        &mut self,
-        outgoing: &[u8],
-        incoming: &mut [u8],
-        _max_resp_frame: Option<usize>,
-    ) -> Result<usize, ()> {
-        let mut side = ServerSide {
-            bufs: Bufs::new(),
-            io: OneFrame {
-                incoming: Some(outgoing.to_vec()),
-                outgoing: None,
-            },
-        };
-        let served = <Impl as composite::Server>::serve_one(&mut self.server, &mut side).unwrap();
-        self.served.push(served);
-        let reply = side.io.outgoing.ok_or(())?;
-        incoming[..reply.len()].copy_from_slice(&reply);
-        Ok(reply.len())
-    }
-
-    fn receive_raw_frame(
-        &mut self,
-        _incoming: &mut [u8],
-        _max_resp_frame: Option<usize>,
-    ) -> Result<Option<usize>, Self::Error> {
-        Ok(None)
-    }
-}
-
-struct Client {
-    bufs: Bufs,
-    io: Loopback,
-    seqno: u16,
-}
-
-impl client::Backend for Client {
-    type Storage = Bufs;
-    type Io = Loopback;
-
-    fn next_sequence_number(&mut self) -> u16 {
-        self.seqno = self.seqno.wrapping_add(1);
-        self.seqno
-    }
-
-    fn parts(&mut self) -> (&mut Bufs, &mut Loopback) {
-        (&mut self.bufs, &mut self.io)
-    }
-}
-
-fn client() -> Client {
-    Client {
-        bufs: Bufs::new(),
-        io: Loopback {
-            server: Impl {
-                name: "temper".into(),
-            },
-            served: Vec::new(),
-        },
-        seqno: 0,
-    }
+/// A client served in memory by an [`Impl`] through the composite's `serve_one`
+fn client() -> Client<Bufs, impl FnMut(&[u8]) -> Reply> {
+    let mut server = Impl {
+        name: "temper".into(),
+    };
+    Client::new(Bufs::new(), move |frame: &[u8]| {
+        serve_frame(Bufs::new(), frame, |side| {
+            <Impl as composite::Server>::serve_one(&mut server, side).unwrap()
+        })
+    })
 }
 
 #[test]
@@ -200,11 +98,7 @@ fn dispatches_to_each_interface() {
 #[test]
 fn unknown_method() {
     let mut client = client();
-    let resp = client::Backend::send_then_receive_raw(
-        &mut client,
-        <unrouted::methods::nope as Method>::KEY,
-        &[1],
-    );
+    let resp = client.send_then_receive_raw(<unrouted::methods::nope as Method>::KEY, &[1]);
     assert_eq!(
         resp,
         Err(ClientIoError::Client(ClientError::Server(

@@ -114,7 +114,7 @@ impl<S: Storage> UdpClient<S> {
     /// The current [`VersionSelect`]. After a response from the server,
     /// [`VersionSelect::Auto`] becomes [`VersionSelect::Fixed`] with the
     /// server's version.
-    pub fn version(&self) -> VersionSelect {
+    pub fn version_select(&self) -> VersionSelect {
         self.version
     }
 

@@ -17,9 +17,9 @@ use crate::{
 #[derive(Debug, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ClientIoError<E> {
-    #[error("Experienced an error while performing protocol operations.")]
+    #[error("the frames exchanged were invalid or unexpected")]
     Client(#[from] ClientError),
-    #[error("Experienced an error with the underlying I/O layer while exchanging frames.")]
+    #[error("the `Io` failed while exchanging frames")]
     Io(#[source] E),
 }
 
@@ -37,24 +37,24 @@ pub enum ClientError {
     /// This includes a first byte that is not a known [`WireVersion`], as
     /// [`HeaderError::UnsupportedVersion`]. Nothing is claimed about the
     /// sender's version: the frame may just be garbage.
-    #[error("Received a response, but unable to deserialize a header from the (alleged) response")]
+    #[error("received a response, but failed to deserialize its header")]
     ResponseHeaderDeserialize(#[source] HeaderError),
-    #[error("Received a reasonable `Header`, but unable to deserialize the body of the response")]
+    #[error("deserialized the response header, but failed to deserialize the response body")]
     ResponseBodyDeserialize(#[source] crate::DeError),
-    #[error("Deserialized the response body, but the frame contained extra bytes after it")]
+    #[error("deserialized the response body, but the frame contained extra bytes after it")]
     ResponseBodyTrailingBytes,
     /// The response has a well-formed header of a known [`WireVersion`] other
     /// than the request's, but is not a version mismatch reply (see
     /// [`ClientError::ServerVersionMismatch`]).
-    #[error("The response used wire version {0:?}, but is not a version mismatch reply")]
+    #[error("the response used wire version {0:?}, but is not a version mismatch reply")]
     ResponseUnexpectedVersion(WireVersion),
-    #[error("The response contained an unexpected Operation field")]
+    #[error("the response has an unexpected `Operation`")]
     ResponseBadOperation,
-    #[error("The response contained an unexpected sequence number")]
+    #[error("the response has an unexpected sequence number")]
     ResponseBadSeqno,
-    #[error("The response contained an unexpected type tag `Key`")]
+    #[error("the response has an unexpected `Key`")]
     ResponseKeyMismatch,
-    #[error("The server was unable to serve the request, and replied with an error instead.")]
+    #[error("the server could not serve the request, and replied with {0}")]
     Server(WireError),
     /// The server rejected the request's [`WireVersion`], and replied with the
     /// contained version.
@@ -62,17 +62,17 @@ pub enum ClientError {
     /// Only returned for a confirmed version mismatch reply: an error response
     /// with our sequence number (or `0`), the error key of that version, and
     /// exactly a [`WireError::SERVER_VERSION_MISMATCH`] body.
-    #[error("The server does not speak the request's wire version, and replied with {0:?}")]
+    #[error("the server does not speak the request's wire version, and replied with {0:?}")]
     ServerVersionMismatch(WireVersion),
     /// The client can't make a key for the selected [`WireVersion`], e.g.
     /// [`WireVersion::V1`] without the `legacy-keys` feature.
-    #[error("The client has no key for wire version {0:?}")]
+    #[error("the client has no key for wire version {0:?}")]
     NoKeyForVersion(WireVersion),
     /// The response could not be found in the [`Storage`]'s response
     /// buffer: the [`Io`] reported a frame longer than the buffer, or
     /// [`Storage::buffers`] returned a shorter buffer when the response was read
     /// back.
-    #[error("The response body was not in the storage's response buffer")]
+    #[error("the response was not in the storage's response buffer")]
     ResponseOutsideBuffer,
 }
 
@@ -172,11 +172,6 @@ pub trait Backend {
 
     /// The [`VersionSelect`] used for typed requests, if the backend keeps one.
     /// `None` (the default) always uses [`WireVersion::CURRENT`].
-    ///
-    /// With [`VersionSelect::Auto`], the backend's [`Storage`] must return the
-    /// same buffers from every call to [`Storage::buffers`], as the response to
-    /// the first request is found again after the `VersionSelect` has been
-    /// updated.
     fn version_select(&mut self) -> Option<&mut VersionSelect> {
         None
     }
@@ -244,16 +239,15 @@ pub trait Backend {
         key: Key,
         rqst_body: &[u8],
     ) -> Result<RawResponse<'resp>, ClientIoError<<Self::Io as Io>::Error>> {
-        let Exchanged { resp, .. } =
-            exchange_once(self, version, key, None, &|buf: &mut [u8]| {
-                buf.get_mut(..rqst_body.len())
-                    .ok_or(ClientError::RequestSerialize(
-                        postcard::SerializerError::PushError(postcard::BufferFull),
-                    ))?
-                    .copy_from_slice(rqst_body);
-                Ok(rqst_body.len())
-            })?;
-        Ok(resp)
+        let (hedr, body) = exchange_once(&mut *self, version, key, None, &|buf: &mut [u8]| {
+            buf.get_mut(..rqst_body.len())
+                .ok_or(ClientError::RequestSerialize(
+                    postcard::SerializerError::PushError(postcard::BufferFull),
+                ))?
+                .copy_from_slice(rqst_body);
+            Ok(rqst_body.len())
+        })?;
+        response_in(self, hedr, body)
     }
 }
 
@@ -298,27 +292,25 @@ where
         None => WireVersion::CURRENT,
         Some(VersionSelect::Fixed(v)) => v,
         Some(VersionSelect::Auto) => {
-            return exchange_auto(backend, key_for, max_resp_frame, write_body);
+            let (hedr, body) = exchange_auto(&mut *backend, key_for, max_resp_frame, &write_body)?;
+            return response_in(backend, hedr, body);
         }
     };
     let key = key_for(version).ok_or(ClientError::NoKeyForVersion(version))?;
-    let Exchanged { resp, .. } = exchange_once(backend, version, key, max_resp_frame, &write_body)?;
-    Ok(resp)
+    let (hedr, body) = exchange_once(&mut *backend, version, key, max_resp_frame, &write_body)?;
+    response_in(backend, hedr, body)
 }
 
+/// A response header, and the range of the response buffer holding the body
+type Found = (Header, Range<usize>);
+
 /// [`exchange`] for [`VersionSelect::Auto`]
-///
-/// If the first attempt succeeds, its response can't be returned directly: the
-/// borrow of `backend` would then have to last for `'resp` on every path,
-/// including the one that sends the request again (a known limitation of the
-/// borrow checker). Instead, the response body's position in the response
-/// buffer is recorded, and found again with a new borrow.
-fn exchange_auto<'resp, B, K, F>(
-    backend: &'resp mut B,
+fn exchange_auto<B, K, F>(
+    backend: &mut B,
     key_for: K,
     max_resp_frame: Option<usize>,
-    write_body: F,
-) -> Result<RawResponse<'resp>, ClientIoError<<B::Io as Io>::Error>>
+    write_body: &F,
+) -> Result<Found, ClientIoError<<B::Io as Io>::Error>>
 where
     B: Backend + ?Sized,
     K: Fn(WireVersion) -> Option<Key>,
@@ -327,46 +319,41 @@ where
     let first = WireVersion::CURRENT;
     let key = key_for(first).ok_or(ClientError::NoKeyForVersion(first))?;
 
-    let first_try = match exchange_once(&mut *backend, first, key, max_resp_frame, &write_body) {
-        Ok(Exchanged { resp, body }) => FirstTry::Found(resp.hedr, body),
-        Err(ClientIoError::Client(ClientError::ServerVersionMismatch(v))) => FirstTry::Retry(v),
-        // The server replied in our version, so we know it speaks it.
-        Err(ClientIoError::Client(e @ ClientError::Server(_))) => {
+    match exchange_once(&mut *backend, first, key, max_resp_frame, write_body) {
+        Ok(found) => {
             set_version(backend, first);
-            return Err(e.into());
+            Ok(found)
         }
-        // Nothing was learned about the server, stay in `Auto`.
-        Err(e) => return Err(e),
-    };
-
-    match first_try {
-        FirstTry::Found(hedr, range) => {
-            set_version(backend, first);
-            let (storage, _) = backend.parts();
-            let resp_buf: &'resp [u8] = storage.buffers().resp_buf;
-            let body = resp_buf
-                .get(range)
-                .ok_or(ClientError::ResponseOutsideBuffer)?;
-            Ok(RawResponse { hedr, body })
-        }
-        FirstTry::Retry(server) => {
+        Err(ClientIoError::Client(ClientError::ServerVersionMismatch(server))) => {
             let Some(key) = key_for(server) else {
                 return Err(ClientError::ServerVersionMismatch(server).into());
             };
             set_version(backend, server);
-            let Exchanged { resp, .. } =
-                exchange_once(backend, server, key, max_resp_frame, &write_body)?;
-            Ok(resp)
+            exchange_once(backend, server, key, max_resp_frame, write_body)
         }
+        // The server replied in our version, so we know it speaks it.
+        Err(ClientIoError::Client(e @ ClientError::Server(_))) => {
+            set_version(backend, first);
+            Err(e.into())
+        }
+        // Nothing was learned about the server, stay in `Auto`.
+        Err(e) => Err(e),
     }
 }
 
-/// The outcome of [`exchange_auto`]'s first attempt
-enum FirstTry {
-    /// A response, and the range of the response buffer holding its body
-    Found(Header, Range<usize>),
-    /// The server speaks this version instead
-    Retry(WireVersion),
+/// The response with header `hedr`, and its body at `body` in the response
+/// buffer
+fn response_in<'resp, B: Backend + ?Sized>(
+    backend: &'resp mut B,
+    hedr: Header,
+    body: Range<usize>,
+) -> Result<RawResponse<'resp>, ClientIoError<<B::Io as Io>::Error>> {
+    let (storage, _) = backend.parts();
+    let resp_buf: &'resp [u8] = storage.buffers().resp_buf;
+    let body = resp_buf
+        .get(body)
+        .ok_or(ClientError::ResponseOutsideBuffer)?;
+    Ok(RawResponse { hedr, body })
 }
 
 /// Resolves a [`VersionSelect::Auto`]
@@ -382,13 +369,13 @@ fn set_version<B: Backend + ?Sized>(backend: &mut B, version: WireVersion) {
 /// number of bytes used.
 ///
 /// Sent with `version` and `key`, ignoring the [`VersionSelect`].
-fn exchange_once<'resp, B, F>(
-    backend: &'resp mut B,
+fn exchange_once<B, F>(
+    backend: &mut B,
     version: WireVersion,
     key: Key,
     max_resp_frame: Option<usize>,
     write_body: &F,
-) -> Result<Exchanged<'resp>, ClientIoError<<B::Io as Io>::Error>>
+) -> Result<Found, ClientIoError<<B::Io as Io>::Error>>
 where
     B: Backend + ?Sized,
     F: Fn(&mut [u8]) -> Result<usize, ClientError> + ?Sized,
@@ -405,29 +392,11 @@ where
     let body_len = write_body(body_buf)?;
     let hedr_rqst = Header {
         op: Operation::Request,
-        version: version.to_u8(),
+        version,
         seqno,
         key,
     };
-    let (hedr, body) = exchange_frame(
-        io,
-        &hedr_rqst,
-        rqst_buf,
-        body_len,
-        &mut *resp_buf,
-        max_resp_frame,
-    )?;
-    let resp_buf: &'resp [u8] = resp_buf;
-    let resp = RawResponse {
-        hedr,
-        body: &resp_buf[body.clone()],
-    };
-    Ok(Exchanged { resp, body })
-}
-
-struct Exchanged<'resp> {
-    resp: RawResponse<'resp>,
-    body: Range<usize>,
+    exchange_frame(io, &hedr_rqst, rqst_buf, body_len, resp_buf, max_resp_frame)
 }
 
 /// Writes the request header in front of a body of `body_len` bytes, sends the
@@ -443,7 +412,7 @@ fn exchange_frame<I>(
     body_len: usize,
     resp_buf: &mut [u8],
     max_resp_frame: Option<usize>,
-) -> Result<(Header, Range<usize>), ClientIoError<I::Error>>
+) -> Result<Found, ClientIoError<I::Error>>
 where
     I: Io + ?Sized,
 {
@@ -522,10 +491,8 @@ pub(crate) fn read_response_header<'a>(
     // `SERVER_VERSION_MISMATCH` error in its own version. `read_from_any`
     // only returns known versions, and only a confirmed mismatch reply is
     // reported as such.
-    let version = WireVersion::from_u8(hedr_resp.version).ok_or(
-        ClientError::ResponseHeaderDeserialize(HeaderError::UnsupportedVersion(hedr_resp.version)),
-    )?;
-    if hedr_resp.version != hedr_rqst.version {
+    let version = hedr_resp.version;
+    if version != hedr_rqst.version {
         let is_mismatch = hedr_resp.op == Operation::ErrorResponse
             && (hedr_resp.seqno == hedr_rqst.seqno || hedr_resp.seqno == 0)
             && WireError::key_for(version) == hedr_resp.key

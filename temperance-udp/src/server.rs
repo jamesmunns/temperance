@@ -14,7 +14,7 @@ use temperance::{
     ServerIoError,
     io::{
         Storage,
-        server::{Backend, Io, RawIoFrame, ReceivedFrame},
+        server::{Backend, Io, ReceivedFrame},
     },
 };
 
@@ -61,10 +61,11 @@ impl Io for BoundUdpSocket {
 
     fn send_one_frame_raw(
         &mut self,
-        outgoing: RawIoFrame<'_, Self::Meta>,
+        meta: Self::Meta,
+        frame: &[u8],
     ) -> Result<(), ServerIoError<Self::Error>> {
         self.0
-            .send_to(outgoing.raw, outgoing.meta)
+            .send_to(frame, meta)
             .map(drop)
             .map_err(ServerIoError::Io)
     }

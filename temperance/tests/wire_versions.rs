@@ -155,9 +155,10 @@ fn serve(server: Server, rqst: &[u8]) -> Vec<u8> {
                 }
                 fn send_one_frame_raw(
                     &mut self,
-                    out: s::RawIoFrame<'_, ()>,
+                    _meta: (),
+                    frame: &[u8],
                 ) -> Result<(), s::ServerIoError<()>> {
-                    self.1 = out.raw.to_vec();
+                    self.1 = frame.to_vec();
                     Ok(())
                 }
             }
@@ -413,7 +414,7 @@ fn raw_versioned_old_server() {
     let resp = c
         .send_then_receive_raw_versioned(WireVersion::V1, key, &[21])
         .unwrap();
-    assert_eq!(resp.hedr.version, 1);
+    assert_eq!(resp.hedr.version, WireVersion::V1);
     assert_eq!(resp.body, [42]);
     assert_eq!(*sent.borrow(), [1]);
 }
@@ -470,7 +471,7 @@ fn other_version_response() {
     // A v1 response to `double`, as if the client had sent a v1 request
     let mut frame = [0u8; 13];
     Header {
-        version: 1,
+        version: WireVersion::V1,
         op: Operation::Response,
         seqno: 42,
         key: postcard_schema::Key::from_bytes([1, 2, 3, 4, 5, 6, 7, 8]),
