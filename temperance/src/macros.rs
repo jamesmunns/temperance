@@ -207,7 +207,7 @@ macro_rules! interface {
                 /// [`compose_interfaces!`]: crate::compose_interfaces
                 fn try_dispatch_one<'resp>(
                     &mut self,
-                    req_raw: RequestRaw<'_>,
+                    req_raw: &mut RequestRaw<'_>,
                     output: &'resp mut [u8],
                 ) -> $crate::io::server::Dispatched<'resp> {
                     // This block ensures that there are no key collisions in all methods
@@ -225,7 +225,7 @@ macro_rules! interface {
                     // patterns can compile to a byte-wise decision tree, which is
                     // less performant at the time of writing. Using `match` instead
                     // of a list of `ifs` seems to make no code size difference.
-                    let key = u64::from_le_bytes(req_raw.hedr.key.to_bytes());
+                    let key = u64::from_le_bytes(req_raw.hedr().key.to_bytes());
                     $(
                         $(#[cfg($mthd_cfg)])?
                         {
@@ -252,7 +252,7 @@ macro_rules! interface {
                 /// the key didn't match.
                 fn dispatch_one<'resp>(
                     &mut self,
-                    req_raw: RequestRaw<'_>,
+                    req_raw: &mut RequestRaw<'_>,
                     output: &'resp mut [u8],
                 ) -> Result<&'resp [u8], $crate::ServerError> {
                     match self.try_dispatch_one(req_raw, output) {
@@ -386,7 +386,7 @@ macro_rules! compose_interfaces {
                 /// didn't match a method of any of the composed interfaces.
                 fn try_dispatch_one<'buf>(
                     &mut self,
-                    req_raw: $crate::RequestRaw<'_>,
+                    req_raw: &mut $crate::RequestRaw<'_>,
                     output: &'buf mut [u8],
                 ) -> $crate::io::server::Dispatched<'buf>;
 
@@ -394,7 +394,7 @@ macro_rules! compose_interfaces {
                 /// the key didn't match.
                 fn dispatch_one<'buf>(
                     &mut self,
-                    req_raw: $crate::RequestRaw<'_>,
+                    req_raw: &mut $crate::RequestRaw<'_>,
                     output: &'buf mut [u8],
                 ) -> Result<&'buf [u8], $crate::ServerError> {
                     match self.try_dispatch_one(req_raw, output) {
@@ -463,7 +463,7 @@ macro_rules! compose_interfaces {
             {
                 fn try_dispatch_one<'buf>(
                     &mut self,
-                    req_raw: $crate::RequestRaw<'_>,
+                    req_raw: &mut $crate::RequestRaw<'_>,
                     output: &'buf mut [u8],
                 ) -> $crate::io::server::Dispatched<'buf> {
                     // Check all the merged keys to make sure that none of the composed

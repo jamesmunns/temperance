@@ -14,7 +14,7 @@ use temperance::{
     ServerIoError,
     io::{
         Storage,
-        server::{Backend, Io, RawIoFrame},
+        server::{Backend, Io, RawIoFrame, ReceivedFrame},
     },
 };
 
@@ -48,15 +48,12 @@ impl Io for BoundUdpSocket {
     type Error = io::Error;
     type Meta = SocketAddr;
 
-    fn recv_one_frame_raw<'data>(
+    fn recv_one_frame_raw(
         &mut self,
-        incoming: &'data mut [u8],
-    ) -> Result<Option<RawIoFrame<'data, Self::Meta>>, ServerIoError<Self::Error>> {
+        incoming: &mut [u8],
+    ) -> Result<Option<ReceivedFrame<Self::Meta>>, ServerIoError<Self::Error>> {
         match self.0.recv_from(incoming) {
-            Ok((used, peer)) => Ok(Some(RawIoFrame {
-                meta: peer,
-                raw: &incoming[..used],
-            })),
+            Ok((len, peer)) => Ok(Some(ReceivedFrame { meta: peer, len })),
             Err(e) if is_timeout(&e) => Ok(None),
             Err(e) => Err(ServerIoError::Io(e)),
         }

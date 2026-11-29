@@ -140,16 +140,18 @@ fn serve(server: Server, rqst: &[u8]) -> Vec<u8> {
             impl s::Io for Io2 {
                 type Meta = ();
                 type Error = ();
-                fn recv_one_frame_raw<'d>(
+                fn recv_one_frame_raw(
                     &mut self,
-                    buf: &'d mut [u8],
-                ) -> Result<Option<s::RawIoFrame<'d, ()>>, s::ServerIoError<()>> {
+                    buf: &mut [u8],
+                ) -> Result<Option<s::ReceivedFrame<()>>, s::ServerIoError<()>> {
                     let Some(f) = self.0.take() else {
                         return Ok(None);
                     };
-                    let raw = &mut buf[..f.len()];
-                    raw.copy_from_slice(&f);
-                    Ok(Some(s::RawIoFrame { meta: (), raw }))
+                    buf[..f.len()].copy_from_slice(&f);
+                    Ok(Some(s::ReceivedFrame {
+                        meta: (),
+                        len: f.len(),
+                    }))
                 }
                 fn send_one_frame_raw(
                     &mut self,
@@ -234,26 +236,34 @@ fn serve(server: Server, rqst: &[u8]) -> Vec<u8> {
 struct LoopIo {
     server: Server,
     sent: Rc<RefCell<Vec<u8>>>,
-    /// Reply from outside of the response buffer
-    leak: bool,
+    /// Report a reply longer than the response buffer
+    too_long: bool,
 }
 
 impl Io for LoopIo {
     type Error = ();
 
-    fn send_then_receive_raw_frames<'a>(
+    fn send_then_receive_raw_frames(
         &mut self,
         outgoing: &[u8],
-        incoming: &'a mut [u8],
-    ) -> Result<&'a [u8], ()> {
+        incoming: &mut [u8],
+        _max_resp_frame: Option<usize>,
+    ) -> Result<usize, ()> {
         self.sent.borrow_mut().push(outgoing[0]);
         let reply = serve(self.server, outgoing);
-        if self.leak {
-            return Ok(Vec::leak(reply));
+        if self.too_long {
+            return Ok(incoming.len() + 1);
         }
-        let raw = &mut incoming[..reply.len()];
-        raw.copy_from_slice(&reply);
-        Ok(raw)
+        incoming[..reply.len()].copy_from_slice(&reply);
+        Ok(reply.len())
+    }
+
+    fn receive_raw_frame(
+        &mut self,
+        _incoming: &mut [u8],
+        _max_resp_frame: Option<usize>,
+    ) -> Result<Option<usize>, Self::Error> {
+        Ok(None)
     }
 }
 
@@ -288,7 +298,7 @@ fn client(server: Server, select: Option<VersionSelect>) -> (Client, Rc<RefCell<
         io: LoopIo {
             server,
             sent: sent.clone(),
-            leak: false,
+            too_long: false,
         },
         select,
     };
@@ -384,13 +394,15 @@ fn auto_new_server_error() {
 }
 
 #[test]
-fn auto_outside_buffer() {
-    let (mut c, _sent) = client(Server::New, Some(VersionSelect::Auto));
-    c.io.leak = true;
-    assert_eq!(
-        double(&mut c, 21),
-        Err(ClientIoError::Client(ClientError::ResponseOutsideBuffer))
-    );
+fn reply_longer_than_buffer() {
+    for select in [None, Some(VersionSelect::Auto)] {
+        let (mut c, _sent) = client(Server::New, select);
+        c.io.too_long = true;
+        assert_eq!(
+            double(&mut c, 21),
+            Err(ClientIoError::Client(ClientError::ResponseOutsideBuffer))
+        );
+    }
 }
 
 #[cfg(feature = "legacy-keys")]
@@ -425,14 +437,22 @@ fn other_version_response() {
     struct Canned(Vec<u8>);
     impl Io for Canned {
         type Error = ();
-        fn send_then_receive_raw_frames<'a>(
+        fn send_then_receive_raw_frames(
             &mut self,
             _: &[u8],
-            incoming: &'a mut [u8],
-        ) -> Result<&'a [u8], ()> {
-            let raw = &mut incoming[..self.0.len()];
-            raw.copy_from_slice(&self.0);
-            Ok(raw)
+            incoming: &mut [u8],
+            _max_resp_frame: Option<usize>,
+        ) -> Result<usize, ()> {
+            incoming[..self.0.len()].copy_from_slice(&self.0);
+            Ok(self.0.len())
+        }
+
+        fn receive_raw_frame(
+            &mut self,
+            _incoming: &mut [u8],
+            _max_resp_frame: Option<usize>,
+        ) -> Result<Option<usize>, Self::Error> {
+            Ok(None)
         }
     }
     struct CannedClient(Bufs, Canned);

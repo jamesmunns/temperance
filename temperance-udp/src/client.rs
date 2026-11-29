@@ -42,14 +42,22 @@ impl ConnectedUdpSocket {
 impl Io for ConnectedUdpSocket {
     type Error = io::Error;
 
-    fn send_then_receive_raw_frames<'a>(
+    fn send_then_receive_raw_frames(
         &mut self,
         outgoing: &[u8],
-        incoming: &'a mut [u8],
-    ) -> Result<&'a [u8], Self::Error> {
+        incoming: &mut [u8],
+        _max_resp_frame: Option<usize>,
+    ) -> Result<usize, Self::Error> {
         self.0.send(outgoing)?;
-        let used = self.0.recv(incoming)?;
-        Ok(&incoming[..used])
+        self.0.recv(incoming)
+    }
+
+    fn receive_raw_frame(
+        &mut self,
+        incoming: &mut [u8],
+        _max_resp_frame: Option<usize>,
+    ) -> Result<Option<usize>, Self::Error> {
+        self.0.recv(incoming).map(Some)
     }
 }
 

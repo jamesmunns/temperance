@@ -1,5 +1,7 @@
 //! Tests for how the client handles the frames it receives
 
+use std::collections::VecDeque;
+
 use postcard_schema::key::Key;
 
 use serde::Serialize;
@@ -24,21 +26,42 @@ const DOUBLE: Key = <example::methods::double as Method>::KEY;
 autobuffer!(Bufs, example);
 
 /// Replies to every request with the same canned frame
+///
+/// The reply is queued behind any frames in `stale`, which stand in for late
+/// replies to earlier requests.
 struct FakeIo {
     reply: Vec<u8>,
+    stale: VecDeque<Vec<u8>>,
+}
+
+impl FakeIo {
+    /// Delivers the front of `stale` into `incoming`
+    fn deliver(&mut self, incoming: &mut [u8]) -> Option<usize> {
+        let frame = self.stale.pop_front()?;
+        incoming[..frame.len()].copy_from_slice(&frame);
+        Some(frame.len())
+    }
 }
 
 impl Io for FakeIo {
     type Error = ();
 
-    fn send_then_receive_raw_frames<'a>(
+    fn send_then_receive_raw_frames(
         &mut self,
         _outgoing: &[u8],
-        incoming: &'a mut [u8],
-    ) -> Result<&'a [u8], ()> {
-        let raw = &mut incoming[..self.reply.len()];
-        raw.copy_from_slice(&self.reply);
-        Ok(raw)
+        incoming: &mut [u8],
+        _max_resp_frame: Option<usize>,
+    ) -> Result<usize, ()> {
+        self.stale.push_back(self.reply.clone());
+        Ok(self.deliver(incoming).unwrap())
+    }
+
+    fn receive_raw_frame(
+        &mut self,
+        incoming: &mut [u8],
+        _max_resp_frame: Option<usize>,
+    ) -> Result<Option<usize>, ()> {
+        Ok(self.deliver(incoming))
     }
 }
 
@@ -78,9 +101,17 @@ fn frame<T: Serialize>(op: Operation, seqno: u16, key: Key, body: &T) -> Vec<u8>
 
 /// Call `double(21)`, receiving the given reply frame
 fn call(reply: Vec<u8>) -> Result<u32, ClientIoError<()>> {
+    call_after(vec![], reply)
+}
+
+/// Like [`call`], but receiving the `stale` frames before the reply
+fn call_after(stale: Vec<Vec<u8>>, reply: Vec<u8>) -> Result<u32, ClientIoError<()>> {
     let mut backend = TestBackend {
         bufs: Bufs::new(),
-        io: FakeIo { reply },
+        io: FakeIo {
+            reply,
+            stale: stale.into(),
+        },
     };
     backend.double(&21).map(|resp| resp.body)
 }
@@ -290,7 +321,10 @@ fn raw_response() {
     let reply = frame(Operation::Response, 42, DOUBLE, &42u32);
     let mut backend = TestBackend {
         bufs: Bufs::new(),
-        io: FakeIo { reply },
+        io: FakeIo {
+            reply,
+            stale: VecDeque::new(),
+        },
     };
     let resp = backend.send_then_receive_raw(DOUBLE, &[21]).unwrap();
     assert_eq!(resp.hedr.key, DOUBLE);
@@ -305,7 +339,10 @@ fn raw_checks_header() {
     let reply = frame(Operation::Response, 42, WireError::KEY, &42u32);
     let mut backend = TestBackend {
         bufs: Bufs::new(),
-        io: FakeIo { reply },
+        io: FakeIo {
+            reply,
+            stale: VecDeque::new(),
+        },
     };
     assert_eq!(
         backend.send_then_receive_raw(DOUBLE, &[21]),
@@ -317,12 +354,42 @@ fn raw_checks_header() {
 fn raw_request_too_large() {
     let mut backend = TestBackend {
         bufs: Bufs::new(),
-        io: FakeIo { reply: vec![] },
+        io: FakeIo {
+            reply: vec![],
+            stale: VecDeque::new(),
+        },
     };
     assert_eq!(
         backend.send_then_receive_raw(DOUBLE, &[0; 64]),
         Err(ClientIoError::Client(ClientError::RequestSerialize(
             postcard::SerializerError::PushError(postcard::BufferFull)
         )))
+    );
+}
+
+#[test]
+fn stale_replies_are_skipped() {
+    let stale = vec![
+        frame(Operation::Response, 41, DOUBLE, &1234u32),
+        frame(
+            Operation::ErrorResponse,
+            41,
+            WireError::KEY,
+            &WireError::SERVER_BAD_BODY,
+        ),
+    ];
+    let reply = frame(Operation::Response, 42, DOUBLE, &42u32);
+    assert_eq!(call_after(stale, reply), Ok(42));
+}
+
+#[test]
+fn too_many_stale_replies() {
+    let stale = (0..100)
+        .map(|_| frame(Operation::Response, 41, DOUBLE, &1234u32))
+        .collect();
+    let reply = frame(Operation::Response, 42, DOUBLE, &42u32);
+    assert_eq!(
+        call_after(stale, reply),
+        Err(ClientIoError::Client(ClientError::ResponseBadSeqno))
     );
 }

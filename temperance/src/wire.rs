@@ -245,6 +245,7 @@ impl From<&ServerError> for WireError {
             ServerError::RequestBodyTrailingBytes => Self::SERVER_BAD_BODY,
             ServerError::ResponseHeaderSerialize(_) => Self::SERVER_RESPOND_FAILED,
             ServerError::ResponseSerialize(_) => Self::SERVER_RESPOND_FAILED,
+            ServerError::RequestOutsideBuffer => Self::SERVER_RESPOND_FAILED,
         }
     }
 }

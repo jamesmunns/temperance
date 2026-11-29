@@ -8,8 +8,6 @@ use crate::{
     wire::{HEADER_LEN, Header, HeaderError, Operation, WIRE_VERSION, WireError},
 };
 
-/// Raw frame received from or sent to the [`Io`] implementation.
-///
 /// This bundles any implementation-specific metadata, such as a peer address
 /// for UDP comms, with the raw frame (which contains a serialized header and
 /// body).
@@ -18,6 +16,16 @@ pub struct RawIoFrame<'data, T> {
     pub meta: T,
     /// Raw serialized frame (header and body).
     pub raw: &'data [u8],
+}
+
+/// A frame received by the [`Io`] implementation, at the start of the buffer
+/// given to [`Io::recv_one_frame_raw`]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReceivedFrame<T> {
+    /// [`Io`] instance specific metadata, if any.
+    pub meta: T,
+    /// The length of the frame (header and body)
+    pub len: usize,
 }
 
 /// Server Errors
@@ -44,6 +52,8 @@ pub enum ServerError {
     ResponseHeaderSerialize(#[source] HeaderError),
     #[error("failed to serialize a response after processing a request")]
     ResponseSerialize(#[source] crate::SerError),
+    #[error("the `Io` reported a request frame longer than the request buffer")]
+    RequestOutsideBuffer,
 }
 
 /// Error with the server
@@ -68,10 +78,13 @@ pub trait Io {
     type Error: Debug;
 
     /// Receive a single raw frame, containing a serialized header and body.
-    fn recv_one_frame_raw<'data>(
+    ///
+    /// The frame must be written to the start of `incoming`, and its length
+    /// returned.
+    fn recv_one_frame_raw(
         &mut self,
-        incoming: &'data mut [u8],
-    ) -> Result<Option<RawIoFrame<'data, Self::Meta>>, ServerIoError<Self::Error>>;
+        incoming: &mut [u8],
+    ) -> Result<Option<ReceivedFrame<Self::Meta>>, ServerIoError<Self::Error>>;
 
     /// Transmit a single raw frame, containing a serialized header and body.
     ///
@@ -171,49 +184,52 @@ pub enum Served {
 /// indicating we were unable to receive or send a response at all.
 pub fn serve_one_with_dispatcher<B: Backend>(
     backend: &mut B,
-    dispatcher: impl for<'a> FnOnce(RequestRaw<'_>, &'a mut [u8]) -> Result<&'a [u8], ServerError>,
+    dispatcher: impl for<'a> FnOnce(&mut RequestRaw<'_>, &'a mut [u8]) -> Result<&'a [u8], ServerError>,
 ) -> Result<Served, ServerIoError<<B::Io as Io>::Error>> {
     let (sto, intfc) = backend.parts();
     let StorageView { rqst_buf, resp_buf } = sto.buffers();
 
     // If we got a fatal wire error, return it with ?
     // If we got no error but no packet, nothing to do
-    let Some(frame) = intfc.recv_one_frame_raw(rqst_buf)? else {
+    let Some(ReceivedFrame { meta, len }) = intfc.recv_one_frame_raw(rqst_buf)? else {
         return Ok(Served::Idle);
     };
 
-    let (hedr, remain) = match Header::read_from(frame.raw) {
-        Ok(h) => h,
+    let Some(raw) = rqst_buf.get_mut(..len) else {
+        let err = ServerError::RequestOutsideBuffer;
+        intfc.send_one_error(meta, None, (&err).into(), resp_buf)?;
+        return Ok(Served::Rejected(err));
+    };
+
+    let mut rqst_raw = match RequestRaw::from_frame(raw) {
+        Ok(r) => r,
         Err(e) => {
             let err = match e {
                 HeaderError::UnsupportedVersion(_) => ServerError::RequestVersionMismatch,
                 e => ServerError::RequestHeaderDeserialize(e),
             };
-            intfc.send_one_error(frame.meta, None, (&err).into(), resp_buf)?;
+            intfc.send_one_error(meta, None, (&err).into(), resp_buf)?;
             return Ok(Served::Rejected(err));
         }
     };
 
+    let hedr = *rqst_raw.hedr();
     let res = if hedr.op != Operation::Request {
         Err(ServerError::RequestWrongOperation)
     } else {
-        let rqst_raw = RequestRaw {
-            hedr: &hedr,
-            body: remain,
-        };
-        dispatcher(rqst_raw, resp_buf)
+        dispatcher(&mut rqst_raw, resp_buf)
     };
 
     match res {
         Ok(outgoing) => {
             intfc.send_one_frame_raw(RawIoFrame {
-                meta: frame.meta,
+                meta,
                 raw: outgoing,
             })?;
             Ok(Served::Responded)
         }
         Err(err) => {
-            intfc.send_one_error(frame.meta, Some(hedr), (&err).into(), resp_buf)?;
+            intfc.send_one_error(meta, Some(hedr), (&err).into(), resp_buf)?;
             Ok(Served::Rejected(err))
         }
     }

@@ -7,7 +7,7 @@ use temperance::interface;
 use temperance::{
     Request, Served, ServerError, ServerIoError, autobuffer,
     interface::Method,
-    io::server::{Backend, Io, RawIoFrame},
+    io::server::{Backend, Io, RawIoFrame, ReceivedFrame},
     wire::{HEADER_LEN, Header, HeaderError, Operation, WIRE_VERSION, WireError},
 };
 
@@ -47,16 +47,18 @@ impl Io for FakeIo {
     type Meta = ();
     type Error = &'static str;
 
-    fn recv_one_frame_raw<'data>(
+    fn recv_one_frame_raw(
         &mut self,
-        incoming: &'data mut [u8],
-    ) -> Result<Option<RawIoFrame<'data, ()>>, ServerIoError<Self::Error>> {
+        incoming: &mut [u8],
+    ) -> Result<Option<ReceivedFrame<()>>, ServerIoError<Self::Error>> {
         let Some(frame) = self.incoming.take() else {
             return Ok(None);
         };
-        let raw = &mut incoming[..frame.len()];
-        raw.copy_from_slice(&frame);
-        Ok(Some(RawIoFrame { meta: (), raw }))
+        incoming[..frame.len()].copy_from_slice(&frame);
+        Ok(Some(ReceivedFrame {
+            meta: (),
+            len: frame.len(),
+        }))
     }
 
     fn send_one_frame_raw(
