@@ -3,10 +3,12 @@
 //! These are re-exported from `__private`, and are not covered by semver.
 
 use postcard_schema::{Schema, key::Key, schema::DataModelType};
+// Builds the table of `flat_interface!`, and names its type
+pub use postcard_schema::{impl_schema_table, schema_table_type};
 
 use crate::{
     Request, RequestRaw,
-    interface::{Method, MethodInfo},
+    interface::{InterfaceInfo, Method, MethodInfo},
     io::server::ServerError,
     wire::{HEADER_LEN, Header, Operation},
 };
@@ -178,4 +180,29 @@ fn write_response_header<'a>(
     };
     hedr.write_to(out)
         .map_err(ServerError::ResponseHeaderSerialize)
+}
+
+/// The request and response schemas of every method, as
+/// `[req0, resp0, req1, resp1, ..]`
+pub const fn flat_schemas<const N: usize>(info: &InterfaceInfo) -> [&'static DataModelType; N] {
+    assert!(N == 2 * info.methods.len(), "wrong schema count");
+    let mut out = [&DataModelType::Unit; N];
+    let mut i = 0;
+    while i < info.methods.len() {
+        out[2 * i] = info.methods[i].req_schema;
+        out[2 * i + 1] = info.methods[i].resp_schema;
+        i += 1;
+    }
+    out
+}
+
+/// The number of name bytes of an interface name and its method names
+pub const fn flat_names_len(name: &str, info: &InterfaceInfo) -> usize {
+    let mut n = name.len();
+    let mut i = 0;
+    while i < info.methods.len() {
+        n += info.methods[i].name.len();
+        i += 1;
+    }
+    n
 }

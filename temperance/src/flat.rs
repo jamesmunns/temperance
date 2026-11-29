@@ -1,896 +1,352 @@
-//! Flattened and de-duplicated interface schemas
+//! Flattened interface descriptions, built on schema tables
 //!
-//! [`InterfaceInfo`] and the [`DataModelType`]s it contains are a graph of
-//! `&'static` references. That's convenient to work with, but means that
-//! placing an `InterfaceInfo` in a `static` also places everything it refers
-//! to in `.rodata`, even if the `static` itself is placed in a non-loaded
-//! (debug only) linker section.
+//! [`InterfaceInfo`] and the `DataModelType`s it contains are a graph of
+//! `&'static` references, so putting one in a `static` also puts everything it
+//! refers to in `.rodata`, even if the `static` is in a non-loaded (debug only)
+//! linker section.
 //!
-//! A [`FlatInterface`] contains the same information as an `InterfaceInfo`,
-//! but with no references. Each part of the [`FlatInterface`] is intern'd into
-//! a de-duplicated array of parts: methods, nodes, children, and names.
+//! A [`FlatInterface`] has the same information with no references. Instead, it
+//! contains a de-duplicated list of the method names, and a postcard-schema
+//! [`SchemaTable`] holding request and response types.
 //!
-//! Definitions of methods and types are built out of indicies of the intern'd
-//! parts.
+//! Each method refers to its types by index into the table's nodes. Keys and
+//! maximum sizes are not stored, as both can be derived from the schemas.
 //!
-//! `FlatInterface`s are built at compile time with the [`flat_interface!`]
-//! macro, and are intended to be read out of a binary by a debugger.
+//! Build one with [`flat_interface!`]. The same macro can also build the
+//! "flat bytes", the postcard encoding of the [`FlatInterface`], as a byte
+//! array.
 //!
-//! ## Building
+//! With the `std` feature, [`OwnedFlatInterface`] is the deserializable form of
+//! the flat bytes, and [`OwnedFlatInterface::decode()`] turns it into an
+//! [`OwnedInterfaceInfo`], recomputing each method's key. A [`FlatInterface`]
+//! can be decoded directly with [`FlatInterface::decode()`].
 //!
-//! Because we are building at compile time, we need to Do Trickery to obtain
-//! right-sized arrays in const context. We use a mix of decl macros and const
-//! fns to achieve this. This is very similar to how `postcard-rpc` tackled
-//! similar problems. This module holds the const-fns, see
-//! [`flat_interface!`] for the macro parts.
-//!
-//! Building works using the following main `const fn`s in this order:
-//!
-//! 1. [`flat_scratch()`] counts nodes, children, and name bytes without any
-//!    de-duplication, giving an upper bound on how much space is needed.
-//! 2. [`FlatScratch::new()`] builds the de-duplicated interface into scratch
-//!    space of that (max) size, which can then be obtained using
-//!    [`FlatScratch::lengths()`] which reports how much of the maxmimum size was
-//!    actually used when de-duplicating.
-//! 3. [`FlatInterface::new()`] copies the deduplicated items (which take up
-//!    a partial slice of the max-size array) into the right-sized array.
-//!
+//! [`SchemaTable`]: postcard_schema::table::SchemaTable
 //! [`flat_interface!`]: crate::flat_interface
 
-use postcard_schema::schema::{Data, DataModelType, NamedField, Variant};
+use postcard_schema::table::{SchemaTable, node::NameRef};
+use serde::{Serialize, Serializer, ser::SerializeStruct};
 
-use crate::interface::{InterfaceInfo, MethodInfo};
-
-/// Current [`FlatInterface`] layout version
-///
-/// Incremented whenever the layout of the flat types changes.
-pub const FLAT_VERSION: u32 = 1;
-
-////////////////////////////////////////////////////////////////////////////////
-// STAGE ONE - `flat_scrach()`
-//
-// Calculate the upper bounds of how large our buffers will need to be,
-// assuming there is absolutely no repetition of any counted part.
-////////////////////////////////////////////////////////////////////////////////
-
-/// Counts the space needed to flatten types, without de-duplication.
-struct Counter {
-    nodes: usize,
-    children: usize,
-    names: usize,
-}
-
-impl Counter {
-    /// Count a given type, recursively.
-    const fn count_ty(&mut self, ty: &DataModelType) {
-        self.nodes += 1;
-
-        // If we are a type that contains types, recurse until we reach a leaf
-        // node (with no children).
-        match ty {
-            DataModelType::Option(inner) => self.count_ty(inner),
-            DataModelType::Seq { element, .. } => self.count_ty(element),
-            DataModelType::Tuple(tys) => self.count_tys(tys),
-            DataModelType::Map { key, val, .. } => {
-                self.count_ty(key);
-                self.count_ty(val);
-            }
-            DataModelType::Struct { name, data } => {
-                self.names += name.len();
-                self.count_data(data);
-            }
-            DataModelType::Enum { name, variants } => {
-                self.names += name.len();
-                self.children += variants.len();
-                let mut i = 0;
-                while i < variants.len() {
-                    self.nodes += 1;
-                    self.names += variants[i].name.len();
-                    self.count_data(&variants[i].data);
-                    i += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Count all of the given types, recursively.
-    const fn count_tys(&mut self, tys: &[&DataModelType]) {
-        self.children += tys.len();
-        let mut i = 0;
-        while i < tys.len() {
-            self.count_ty(tys[i]);
-            i += 1;
-        }
-    }
-
-    /// Count the types of an enum variant, recursively.
-    const fn count_data(&mut self, data: &Data) {
-        self.nodes += 1;
-        match data {
-            Data::Unit => {}
-            Data::Newtype(inner) => self.count_ty(inner),
-            Data::Tuple(tys) => self.count_tys(tys),
-            Data::Struct(fields) => {
-                self.children += fields.len();
-                let mut i = 0;
-                while i < fields.len() {
-                    self.nodes += 1;
-                    self.names += fields[i].name.len();
-                    self.count_ty(fields[i].ty);
-                    i += 1;
-                }
-            }
-        }
-    }
-}
-
-/// The array lengths used when building a [`FlatInterface`]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FlatLengths {
-    pub methods: usize,
-    pub nodes: usize,
-    pub children: usize,
-    pub names: usize,
-}
-
-/// Calculates how much scratch space is needed to flatten an interface.
-///
-/// This is an upper bound, assuming that nothing can be de-duplicated. The
-/// scratch space for children is doubled, as half of it is used as a stack
-/// while building.
-pub const fn flat_scratch(name: &str, info: &InterfaceInfo) -> FlatLengths {
-    let mut c = Counter {
-        nodes: 0,
-        children: 0,
-        names: name.len(),
-    };
-    let mut i = 0;
-    while i < info.methods.len() {
-        let m = &info.methods[i];
-        c.names += m.name.len();
-        c.count_ty(m.req_schema);
-        c.count_ty(m.resp_schema);
-        i += 1;
-    }
-    FlatLengths {
-        methods: info.methods.len(),
-        nodes: c.nodes,
-        children: 2 * c.children,
-        names: c.names,
-    }
-}
-
-////////////////////////////////////////////////////////////////////////////////
-// STAGE TWO - `FlatScratch`
-//
-// Does the intern-ing, using buffers of the max capacity calculated by
-// `flat_scratch` above.
-////////////////////////////////////////////////////////////////////////////////
-
-/// A name, stored in [`FlatInterface::names`]
-///
-/// Names are always UTF-8.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NameRef {
-    /// Offset of the first byte of the name
-    pub offset: u32,
-    /// Length of the name in bytes
-    pub len: u32,
-}
-
-/// A flattened [`MethodInfo`]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FlatMethod {
-    /// The method's name, including the interface name, e.g. `iface/method`
-    pub name: NameRef,
-    /// The method's key
-    pub key: [u8; 8],
-    /// Index of the request type's [`FlatNode`]
-    pub rqst: u32,
-    /// Index of the response type's [`FlatNode`]
-    pub resp: u32,
-}
-
-/// A list of node indices, stored in [`FlatInterface::children`]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Span {
-    /// Offset of the first index
-    pub start: u32,
-    /// Number of indices
-    pub len: u32,
-}
-
-/// A single node of a flattened [`DataModelType`]
-///
-/// See the [module level docs](self) for what each node's children are.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FlatNode {
-    Bool,
-    I8,
-    U8,
-    I16,
-    I32,
-    I64,
-    I128,
-    U16,
-    U32,
-    U64,
-    U128,
-    F32,
-    F64,
-    Char,
-    String {
-        max_len: Option<u32>,
-    },
-    ByteArray {
-        max_len: Option<u32>,
-    },
-    Option {
-        inner: u32,
-    },
-    Unit,
-    Seq {
-        element: u32,
-        max_len: Option<u32>,
-    },
-    Tuple {
-        elems: Span,
-    },
-    Map {
-        key: u32,
-        val: u32,
-        max_len: Option<u32>,
-    },
-    Struct {
-        name: NameRef,
-        data: u32,
-    },
-    Enum {
-        name: NameRef,
-        variants: Span,
-    },
-    Variant {
-        name: NameRef,
-        data: u32,
-    },
-    Field {
-        name: NameRef,
-        ty: u32,
-    },
-    DataUnit,
-    DataNewtype {
-        inner: u32,
-    },
-    DataTuple {
-        elems: Span,
-    },
-    DataStruct {
-        fields: Span,
-    },
-}
-
-/// Writes de-duplicated nodes, children, and names into scratch space.
-///
-/// `children` is used from both ends: [`Span`]s are written from the start,
-/// and the end is used as a stack of node indices, while collecting the nodes
-/// of a span.
-struct Writer<'a> {
-    nodes: &'a mut [FlatNode],
-    n_nodes: usize,
-    children: &'a mut [u32],
-    n_children: usize,
-    /// The bottom of the stack at the end of `children`
-    stack: usize,
-    names: &'a mut [u8],
-    n_names: usize,
-}
-
-impl<'a> Writer<'a> {
-    const fn new(nodes: &'a mut [FlatNode], children: &'a mut [u32], names: &'a mut [u8]) -> Self {
-        Self {
-            stack: children.len(),
-            nodes,
-            n_nodes: 0,
-            children,
-            n_children: 0,
-            names,
-            n_names: 0,
-        }
-    }
-
-    /// Writes all methods, returning the interface name.
-    ///
-    /// Methods are written to `methods` if it's long enough.
-    const fn intern_interface(
-        &mut self,
-        name: &str,
-        info: &InterfaceInfo,
-        methods: &mut [FlatMethod],
-    ) -> NameRef {
-        let name = self.intern_name(name);
-        let mut i = 0;
-        while i < info.methods.len() {
-            let m = self.intern_method(&info.methods[i]);
-            if i < methods.len() {
-                methods[i] = m;
-            }
-            i += 1;
-        }
-        name
-    }
-
-    const fn intern_method(&mut self, m: &MethodInfo) -> FlatMethod {
-        FlatMethod {
-            name: self.intern_name(m.name),
-            key: m.key.to_bytes(),
-            rqst: self.intern_ty(m.req_schema),
-            resp: self.intern_ty(m.resp_schema),
-        }
-    }
-
-    /// Returns the index of `node`, adding it if it isn't already present.
-    const fn intern_node(&mut self, node: FlatNode) -> u32 {
-        let mut i = 0;
-        while i < self.n_nodes {
-            if nodes_eq(&node, &self.nodes[i]) {
-                return to_u32(i);
-            }
-            i += 1;
-        }
-        assert!(self.n_nodes < self.nodes.len(), "out of node space");
-        self.nodes[self.n_nodes] = node;
-        self.n_nodes += 1;
-        to_u32(self.n_nodes - 1)
-    }
-
-    /// Returns a reference to `name`, adding it if it isn't already present.
-    ///
-    /// Any matching run of bytes is used, even if it's part of another name.
-    const fn intern_name(&mut self, name: &str) -> NameRef {
-        let bytes = name.as_bytes();
-        let mut start = 0;
-        while start + bytes.len() <= self.n_names {
-            let mut i = 0;
-            while i < bytes.len() && self.names[start + i] == bytes[i] {
-                i += 1;
-            }
-            if i == bytes.len() {
-                return NameRef {
-                    offset: to_u32(start),
-                    len: to_u32(bytes.len()),
-                };
-            }
-            start += 1;
-        }
-        assert!(
-            self.n_names + bytes.len() <= self.names.len(),
-            "out of name space"
-        );
-        let mut i = 0;
-        while i < bytes.len() {
-            self.names[self.n_names + i] = bytes[i];
-            i += 1;
-        }
-        self.n_names += bytes.len();
-        NameRef {
-            offset: to_u32(self.n_names - bytes.len()),
-            len: to_u32(bytes.len()),
-        }
-    }
-
-    /// Pushes a node index onto the stack, for a span being collected.
-    const fn push_node(&mut self, idx: u32) {
-        assert!(self.stack > self.n_children, "out of children space");
-        self.stack -= 1;
-        self.children[self.stack] = idx;
-    }
-
-    /// Pops the indices pushed since the stack was at `base`, returning a
-    /// span containing them (in the order they were pushed).
-    ///
-    /// An existing span is used if it contains the same indices.
-    const fn pop_span_since(&mut self, base: usize) -> Span {
-        // The stack grows down, so pushed[k] is `self.children[base - 1 - k]`
-        let len = base - self.stack;
-        let mut start = 0;
-        let found = loop {
-            if start + len > self.n_children {
-                break None;
-            }
-            let mut k = 0;
-            while k < len && self.children[start + k] == self.children[base - 1 - k] {
-                k += 1;
-            }
-            if k == len {
-                break Some(start);
-            }
-            start += 1;
-        };
-        let start = match found {
-            Some(start) => start,
-            None => {
-                // `stack <= base - len`, so this can't overwrite the stack
-                // before it's read
-                assert!(self.n_children + len <= self.stack, "out of children space");
-                let mut k = 0;
-                while k < len {
-                    self.children[self.n_children + k] = self.children[base - 1 - k];
-                    k += 1;
-                }
-                self.n_children += len;
-                self.n_children - len
-            }
-        };
-        self.stack = base;
-        Span {
-            start: to_u32(start),
-            len: to_u32(len),
-        }
-    }
-
-    /// Writes a type and its children, returning the type's node index.
-    const fn intern_ty(&mut self, ty: &DataModelType) -> u32 {
-        let node = match ty {
-            DataModelType::Bool => FlatNode::Bool,
-            DataModelType::I8 => FlatNode::I8,
-            DataModelType::U8 => FlatNode::U8,
-            DataModelType::I16 => FlatNode::I16,
-            DataModelType::I32 => FlatNode::I32,
-            DataModelType::I64 => FlatNode::I64,
-            DataModelType::I128 => FlatNode::I128,
-            DataModelType::U16 => FlatNode::U16,
-            DataModelType::U32 => FlatNode::U32,
-            DataModelType::U64 => FlatNode::U64,
-            DataModelType::U128 => FlatNode::U128,
-            DataModelType::F32 => FlatNode::F32,
-            DataModelType::F64 => FlatNode::F64,
-            DataModelType::Char => FlatNode::Char,
-            DataModelType::String { max_len } => FlatNode::String {
-                max_len: to_u32_opt(*max_len),
-            },
-            DataModelType::ByteArray { max_len } => FlatNode::ByteArray {
-                max_len: to_u32_opt(*max_len),
-            },
-            DataModelType::Option(inner) => FlatNode::Option {
-                inner: self.intern_ty(inner),
-            },
-            DataModelType::Unit => FlatNode::Unit,
-            DataModelType::Seq { element, max_len } => FlatNode::Seq {
-                element: self.intern_ty(element),
-                max_len: to_u32_opt(*max_len),
-            },
-            DataModelType::Tuple(tys) => FlatNode::Tuple {
-                elems: self.intern_tys(tys),
-            },
-            DataModelType::Map { key, val, max_len } => FlatNode::Map {
-                key: self.intern_ty(key),
-                val: self.intern_ty(val),
-                max_len: to_u32_opt(*max_len),
-            },
-            DataModelType::Struct { name, data } => FlatNode::Struct {
-                name: self.intern_name(name),
-                data: self.intern_data(data),
-            },
-            DataModelType::Enum { name, variants } => {
-                let name = self.intern_name(name);
-                let base = self.stack;
-                let mut i = 0;
-                while i < variants.len() {
-                    let idx = self.intern_variant(variants[i]);
-                    self.push_node(idx);
-                    i += 1;
-                }
-                FlatNode::Enum {
-                    name,
-                    variants: self.pop_span_since(base),
-                }
-            }
-        };
-        self.intern_node(node)
-    }
-
-    const fn intern_tys(&mut self, tys: &[&DataModelType]) -> Span {
-        let base = self.stack;
-        let mut i = 0;
-        while i < tys.len() {
-            let idx = self.intern_ty(tys[i]);
-            self.push_node(idx);
-            i += 1;
-        }
-        self.pop_span_since(base)
-    }
-
-    const fn intern_variant(&mut self, var: &Variant) -> u32 {
-        let node = FlatNode::Variant {
-            name: self.intern_name(var.name),
-            data: self.intern_data(&var.data),
-        };
-        self.intern_node(node)
-    }
-
-    const fn intern_data(&mut self, data: &Data) -> u32 {
-        let node = match data {
-            Data::Unit => FlatNode::DataUnit,
-            Data::Newtype(inner) => FlatNode::DataNewtype {
-                inner: self.intern_ty(inner),
-            },
-            Data::Tuple(tys) => FlatNode::DataTuple {
-                elems: self.intern_tys(tys),
-            },
-            Data::Struct(fields) => {
-                let base = self.stack;
-                let mut i = 0;
-                while i < fields.len() {
-                    let idx = self.intern_field(fields[i]);
-                    self.push_node(idx);
-                    i += 1;
-                }
-                FlatNode::DataStruct {
-                    fields: self.pop_span_since(base),
-                }
-            }
-        };
-        self.intern_node(node)
-    }
-
-    const fn intern_field(&mut self, field: &NamedField) -> u32 {
-        let node = FlatNode::Field {
-            name: self.intern_name(field.name),
-            ty: self.intern_ty(field.ty),
-        };
-        self.intern_node(node)
-    }
-}
-
-/// A de-duplicated interface, built into scratch space
-///
-/// The const parameters are the scratch space to use, from [`flat_scratch()`].
-/// Only the start of each array is used, see [`FlatScratch::lengths()`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FlatScratch<
-    const METHODS: usize,
-    const S_NODES: usize,
-    const S_CHILDREN: usize,
-    const S_NAMES: usize,
-> {
-    name: NameRef,
-    max_request_size: Option<u32>,
-    max_response_size: Option<u32>,
-    methods: [FlatMethod; METHODS],
-    nodes: [FlatNode; S_NODES],
-    n_nodes: usize,
-    children: [u32; S_CHILDREN],
-    n_children: usize,
-    names: [u8; S_NAMES],
-    n_names: usize,
-}
-
-impl<const METHODS: usize, const S_NODES: usize, const S_CHILDREN: usize, const S_NAMES: usize>
-    FlatScratch<METHODS, S_NODES, S_CHILDREN, S_NAMES>
-{
-    /// Flattens and de-duplicates an interface into scratch space.
-    pub const fn new(name: &str, info: &InterfaceInfo) -> Self {
-        const EMPTY: FlatMethod = FlatMethod {
-            name: NameRef { offset: 0, len: 0 },
-            key: [0; 8],
-            rqst: 0,
-            resp: 0,
-        };
-        assert!(info.methods.len() == METHODS, "wrong method count");
-        let mut out = Self {
-            name: NameRef { offset: 0, len: 0 },
-            max_request_size: to_u32_opt(info.max_request_size),
-            max_response_size: to_u32_opt(info.max_response_size),
-            methods: [EMPTY; METHODS],
-            nodes: [FlatNode::Unit; S_NODES],
-            n_nodes: 0,
-            children: [0; S_CHILDREN],
-            n_children: 0,
-            names: [0; S_NAMES],
-            n_names: 0,
-        };
-        let mut w = Writer::new(&mut out.nodes, &mut out.children, &mut out.names);
-        let name = w.intern_interface(name, info, &mut out.methods);
-        let (n_nodes, n_children, n_names) = (w.n_nodes, w.n_children, w.n_names);
-        out.name = name;
-        out.n_nodes = n_nodes;
-        out.n_children = n_children;
-        out.n_names = n_names;
-        out
-    }
-
-    /// The exact lengths of the arrays needed to hold this interface.
-    pub const fn lengths(&self) -> FlatLengths {
-        FlatLengths {
-            methods: METHODS,
-            nodes: self.n_nodes,
-            children: self.n_children,
-            names: self.n_names,
-        }
-    }
-}
-
-////////////////////////////////////////////////////////////////////////////////
-// STAGE THREE - `FlatInterface`
-//
-// Post-intern-ing, is built to the exact size necessary to contain all
-// de-duplicated items.
-////////////////////////////////////////////////////////////////////////////////
-
-/// A flattened [`InterfaceInfo`]
-///
-/// The const parameters are the number of methods, nodes, children, and name
-/// bytes, calculated with [`FlatScratch::lengths()`]. Use [`flat_interface!`]
-/// rather than building this directly.
-///
-/// [`flat_interface!`]: crate::flat_interface
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FlatInterface<
-    const METHODS: usize,
-    const NODES: usize,
-    const CHILDREN: usize,
-    const NAMES: usize,
-> {
-    /// Always [`FLAT_VERSION`]. Decoders should check this first.
-    pub version: u32,
-    /// Name of the interface
-    pub name: NameRef,
-    /// See [`InterfaceInfo::max_request_size`]
-    pub max_request_size: Option<u32>,
-    /// See [`InterfaceInfo::max_response_size`]
-    pub max_response_size: Option<u32>,
-    pub methods: [FlatMethod; METHODS],
-    /// Unique nodes, each appearing after all of its children
-    pub nodes: [FlatNode; NODES],
-    /// Node indices, referred to by [`Span`]s
-    pub children: [u32; CHILDREN],
-    pub names: [u8; NAMES],
-}
-
-impl<const METHODS: usize, const NODES: usize, const CHILDREN: usize, const NAMES: usize>
-    FlatInterface<METHODS, NODES, CHILDREN, NAMES>
-{
-    /// Copies a flattened interface out of scratch space.
-    ///
-    /// Fails (at compile time, when used in a const context) if the const
-    /// parameters of `Self` don't match [`FlatScratch::lengths()`].
-    pub const fn new<const S_NODES: usize, const S_CHILDREN: usize, const S_NAMES: usize>(
-        scratch: &FlatScratch<METHODS, S_NODES, S_CHILDREN, S_NAMES>,
-    ) -> Self {
-        assert!(scratch.n_nodes == NODES, "wrong node count");
-        assert!(scratch.n_children == CHILDREN, "wrong children count");
-        assert!(scratch.n_names == NAMES, "wrong name byte count");
-        let mut out = Self {
-            version: FLAT_VERSION,
-            name: scratch.name,
-            max_request_size: scratch.max_request_size,
-            max_response_size: scratch.max_response_size,
-            methods: scratch.methods,
-            nodes: [FlatNode::Unit; NODES],
-            children: [0; CHILDREN],
-            names: [0; NAMES],
-        };
-        let mut i = 0;
-        while i < NODES {
-            out.nodes[i] = scratch.nodes[i];
-            i += 1;
-        }
-        let mut i = 0;
-        while i < CHILDREN {
-            out.children[i] = scratch.children[i];
-            i += 1;
-        }
-        let mut i = 0;
-        while i < NAMES {
-            out.names[i] = scratch.names[i];
-            i += 1;
-        }
-        out
-    }
-}
-
-////////////////////////////////////////////////////////////////////////////////
-// Helper methods to paper over the fact that const trait impls aren't a thing
-// yet unfortunately.
-////////////////////////////////////////////////////////////////////////////////
-
-/// const PartialEq for NameRef
-const fn namerefs_eq(a: &NameRef, b: &NameRef) -> bool {
-    a.len == b.len && a.offset == b.offset
-}
-
-/// const PartialEq for Span
-const fn spans_eq(a: &Span, b: &Span) -> bool {
-    a.len == b.len && a.start == b.start
-}
-
-/// const PartialEq for Option<u32>
-const fn opt_eq(a: &Option<u32>, b: &Option<u32>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (None, Some(_)) => false,
-        (Some(_), None) => false,
-        (Some(a), Some(b)) => *a == *b,
-    }
-}
-
-/// const PartialEq for FlatNode
-const fn nodes_eq(a: &FlatNode, b: &FlatNode) -> bool {
-    match (a, b) {
-        (FlatNode::Bool, FlatNode::Bool) => true,
-        (FlatNode::I8, FlatNode::I8) => true,
-        (FlatNode::U8, FlatNode::U8) => true,
-        (FlatNode::I16, FlatNode::I16) => true,
-        (FlatNode::I32, FlatNode::I32) => true,
-        (FlatNode::I64, FlatNode::I64) => true,
-        (FlatNode::I128, FlatNode::I128) => true,
-        (FlatNode::U16, FlatNode::U16) => true,
-        (FlatNode::U32, FlatNode::U32) => true,
-        (FlatNode::U64, FlatNode::U64) => true,
-        (FlatNode::U128, FlatNode::U128) => true,
-        (FlatNode::F32, FlatNode::F32) => true,
-        (FlatNode::F64, FlatNode::F64) => true,
-        (FlatNode::Char, FlatNode::Char) => true,
-        (FlatNode::Unit, FlatNode::Unit) => true,
-        (FlatNode::DataUnit, FlatNode::DataUnit) => true,
-        (FlatNode::String { max_len: max_len_a }, FlatNode::String { max_len: max_len_b }) => {
-            opt_eq(max_len_a, max_len_b)
-        }
-        (
-            FlatNode::ByteArray { max_len: max_len_a },
-            FlatNode::ByteArray { max_len: max_len_b },
-        ) => opt_eq(max_len_a, max_len_b),
-        (FlatNode::Option { inner: inner_a }, FlatNode::Option { inner: inner_b }) => {
-            *inner_a == *inner_b
-        }
-        (
-            FlatNode::Seq {
-                element: element_a,
-                max_len: max_len_a,
-            },
-            FlatNode::Seq {
-                element: element_b,
-                max_len: max_len_b,
-            },
-        ) => *element_a == *element_b && opt_eq(max_len_a, max_len_b),
-        (FlatNode::Tuple { elems: elems_a }, FlatNode::Tuple { elems: elems_b }) => {
-            spans_eq(elems_a, elems_b)
-        }
-        (
-            FlatNode::Map {
-                key: key_a,
-                val: val_a,
-                max_len: max_len_a,
-            },
-            FlatNode::Map {
-                key: key_b,
-                val: val_b,
-                max_len: max_len_b,
-            },
-        ) => *key_a == *key_b && *val_a == *val_b && opt_eq(max_len_a, max_len_b),
-        (
-            FlatNode::Struct {
-                name: name_a,
-                data: data_a,
-            },
-            FlatNode::Struct {
-                name: name_b,
-                data: data_b,
-            },
-        ) => namerefs_eq(name_a, name_b) && *data_a == *data_b,
-        (
-            FlatNode::Enum {
-                name: name_a,
-                variants: variants_a,
-            },
-            FlatNode::Enum {
-                name: name_b,
-                variants: variants_b,
-            },
-        ) => namerefs_eq(name_a, name_b) && spans_eq(variants_a, variants_b),
-        (
-            FlatNode::Variant {
-                name: name_a,
-                data: data_a,
-            },
-            FlatNode::Variant {
-                name: name_b,
-                data: data_b,
-            },
-        ) => namerefs_eq(name_a, name_b) && *data_a == *data_b,
-        (
-            FlatNode::Field {
-                name: name_a,
-                ty: ty_a,
-            },
-            FlatNode::Field {
-                name: name_b,
-                ty: ty_b,
-            },
-        ) => namerefs_eq(name_a, name_b) && *ty_a == *ty_b,
-        (FlatNode::DataNewtype { inner: inner_a }, FlatNode::DataNewtype { inner: inner_b }) => {
-            *inner_a == *inner_b
-        }
-        (FlatNode::DataTuple { elems: elems_a }, FlatNode::DataTuple { elems: elems_b }) => {
-            spans_eq(elems_a, elems_b)
-        }
-        (FlatNode::DataStruct { fields: fields_a }, FlatNode::DataStruct { fields: fields_b }) => {
-            spans_eq(fields_a, fields_b)
-        }
-        _ => false,
-    }
-}
-
-/// Const version of `<usize as TryInto>::try_into().unwrap()`.
-const fn to_u32(n: usize) -> u32 {
-    assert!(n <= u32::MAX as usize, "value too large for a flat schema");
-    n as u32
-}
-
-/// Const version of `usize.map(|n| n.try_into().unwrap())`
-const fn to_u32_opt(n: Option<usize>) -> Option<u32> {
-    match n {
-        Some(n) => Some(to_u32(n)),
-        None => None,
-    }
-}
+use crate::interface::InterfaceInfo;
+use crate::wire::WIRE_VERSION;
 
 #[cfg(feature = "std")]
 pub use decode::*;
 
-#[cfg(feature = "std")]
-mod decode {
-    //! Converting flattened interfaces back into owned schemas
+/// Current [`FlatInterface`] layout version
+///
+/// Incremented whenever the layout of the flat types or their encoding changes.
+pub const FLAT_VERSION: u32 = 2;
 
-    use postcard_schema::key::Key;
-    // Re-exported, as these are part of the decoded output
-    pub use postcard_schema::schema::{
-        OwnedData, OwnedDataModelType, OwnedNamedField, OwnedVariant,
-    };
+/// A method of a [`FlatInterface`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlatMethod {
+    /// The method's name, in [`FlatInterface::names`]
+    pub name: NameRef,
+    /// Index of the request type in `table.nodes`
+    pub rqst: u32,
+    /// Index of the response type in `table.nodes`
+    pub resp: u32,
+}
 
-    use super::*;
+/// An interface with no references, which can be put in a `static`
+///
+/// The const parameters are the numbers of methods and name bytes. `T` is the
+/// type of the table, a [`SchemaTable`]. Use [`flat_interface!`] rather than
+/// writing the type out.
+///
+/// Reading or encoding one with an out of range name or table panics. This
+/// can't happen for one built by this crate.
+///
+/// [`flat_interface!`]: crate::flat_interface
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlatInterface<const METHODS: usize, const NAMES: usize, T> {
+    /// Always [`FLAT_VERSION`]
+    pub version: u32,
+    /// The [`WIRE_VERSION`], which says how keys are computed
+    pub wire_version: u8,
+    /// The interface's name, in `names`
+    pub name: NameRef,
+    /// The methods, in interface order
+    pub methods: [FlatMethod; METHODS],
+    /// The UTF-8 bytes of the interface name and method names
+    pub names: [u8; NAMES],
+    /// Schema table of every request and response type
+    pub table: T,
+}
 
-    /// Errors when decoding a flattened interface
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    #[non_exhaustive]
-    pub enum DecodeError {
-        /// The [`FLAT_VERSION`] is not supported.
-        UnsupportedVersion(u32),
-        /// A method referred to a node past the end of the nodes.
-        MissingNode(usize),
-        /// A node referred to a child that wasn't before it in the nodes.
-        BadReference { parent: usize, child: usize },
-        /// A span was out of bounds.
-        BadSpan(Span),
-        /// A node was found where a different kind of node was expected.
-        UnexpectedNode { idx: usize, node: FlatNode },
-        /// A name was out of bounds, or not UTF-8.
-        BadName(NameRef),
+/// Copies `s` into `names` at `*pos`, advancing `pos`
+const fn push_name(names: &mut [u8], pos: &mut usize, s: &str) -> NameRef {
+    let bytes = s.as_bytes();
+    let offset = *pos;
+    let mut i = 0;
+    while i < bytes.len() {
+        names[offset + i] = bytes[i];
+        i += 1;
     }
+    *pos += bytes.len();
+    assert!(*pos < u32::MAX as usize, "names too large");
+    NameRef {
+        offset: offset as u32,
+        len: bytes.len() as u32,
+    }
+}
 
-    impl core::fmt::Display for DecodeError {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            match self {
-                Self::UnsupportedVersion(v) => {
-                    write!(f, "unsupported flat schema version {v}")
-                }
-                Self::MissingNode(idx) => write!(f, "missing node {idx}"),
-                Self::BadReference { parent, child } => {
-                    write!(f, "node {parent} refers to node {child}")
-                }
-                Self::BadSpan(s) => write!(f, "bad span {s:?}"),
-                Self::UnexpectedNode { idx, node } => {
-                    write!(f, "unexpected node {node:?} at {idx}")
-                }
-                Self::BadName(n) => write!(f, "bad name {n:?}"),
-            }
+impl<
+    const METHODS: usize,
+    const NAMES: usize,
+    const ROOTS: usize,
+    const NODES: usize,
+    const CHILDREN: usize,
+    const VARIANTS: usize,
+    const FIELDS: usize,
+    const NAME_BYTES: usize,
+> FlatInterface<METHODS, NAMES, SchemaTable<ROOTS, NODES, CHILDREN, VARIANTS, FIELDS, NAME_BYTES>>
+{
+    /// Builds an interface from its info and the table of its schemas.
+    ///
+    /// `table` must be built from [`flat_schemas()`], which is
+    /// `[req0, resp0, req1, resp1, ..]`, and `inputs` is the node index of each
+    /// of those schemas. Fails (at compile time, in const context) if the const
+    /// parameters or the length of `inputs` don't match. Use
+    /// [`flat_interface!`] rather than calling this directly.
+    ///
+    /// [`flat_schemas()`]: crate::__private::flat_schemas
+    /// [`flat_interface!`]: crate::flat_interface
+    #[doc(hidden)]
+    pub const fn new(
+        name: &str,
+        info: &InterfaceInfo,
+        table: &SchemaTable<ROOTS, NODES, CHILDREN, VARIANTS, FIELDS, NAME_BYTES>,
+        inputs: &[u32],
+    ) -> Self {
+        assert!(info.methods.len() == METHODS, "wrong method count");
+        assert!(inputs.len() == 2 * METHODS, "wrong input count");
+        let mut names = [0; NAMES];
+        let mut pos = 0;
+        let iface = push_name(&mut names, &mut pos, name);
+        let mut methods = [FlatMethod {
+            name: iface,
+            rqst: 0,
+            resp: 0,
+        }; METHODS];
+        let mut i = 0;
+        while i < METHODS {
+            methods[i] = FlatMethod {
+                name: push_name(&mut names, &mut pos, info.methods[i].name),
+                rqst: inputs[2 * i],
+                resp: inputs[2 * i + 1],
+            };
+            i += 1;
+        }
+        assert!(pos == NAMES, "wrong name byte count");
+        Self {
+            version: FLAT_VERSION,
+            wire_version: WIRE_VERSION,
+            name: iface,
+            methods,
+            names,
+            table: *table,
         }
     }
 
-    impl std::error::Error for DecodeError {}
+    /// The text of `name`, or `None` if it's out of range or not UTF-8
+    pub fn name_str(&self, name: NameRef) -> Option<&str> {
+        name_str(&self.names, name)
+    }
 
-    /// An owned version of [`MethodInfo`]
+    /// The length of this interface's postcard encoding
+    pub const fn encoded_len(&self) -> usize {
+        let mut out = Out {
+            buf: &mut [],
+            pos: 0,
+        };
+        self.write_head(&mut out);
+        out.pos + self.table.encoded_len()
+    }
+
+    /// This interface's postcard encoding, as an array
+    ///
+    /// This is the same as serializing the interface with postcard. Fails (at
+    /// compile time, in const context) if `L` isn't
+    /// [`FlatInterface::encoded_len()`]. Use [`flat_interface!`] rather than
+    /// calling this directly.
+    ///
+    /// [`flat_interface!`]: crate::flat_interface
+    pub const fn to_bytes<const L: usize>(&self) -> [u8; L] {
+        let mut buf = [0; L];
+        let mut out = Out {
+            buf: &mut buf,
+            pos: 0,
+        };
+        self.write_head(&mut out);
+        let pos = out.pos;
+        let (_, rest) = buf.split_at_mut(pos);
+        match self.table.as_table_ref().encode_into(rest) {
+            Some(n) if pos + n == L => buf,
+            _ => panic!("wrong encoded length"),
+        }
+    }
+
+    /// Writes everything but the table
+    const fn write_head(&self, out: &mut Out<'_>) {
+        out.varint(self.version as u64);
+        out.byte(self.wire_version);
+        out.name(&self.names, self.name);
+        out.varint(METHODS as u64);
+        let mut i = 0;
+        while i < METHODS {
+            let m = &self.methods[i];
+            out.name(&self.names, m.name);
+            out.varint(m.rqst as u64);
+            out.varint(m.resp as u64);
+            i += 1;
+        }
+    }
+}
+
+fn name_str(names: &[u8], name: NameRef) -> Option<&str> {
+    let end = (name.offset as usize).checked_add(name.len as usize)?;
+    core::str::from_utf8(names.get(name.offset as usize..end)?).ok()
+}
+
+/// Writes bytes into `buf`, and keeps counting past its end
+struct Out<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl Out<'_> {
+    const fn byte(&mut self, b: u8) {
+        if self.pos < self.buf.len() {
+            self.buf[self.pos] = b;
+        }
+        self.pos += 1;
+    }
+
+    /// A `varint(u64)`, which is also how postcard writes `u32`s and lengths
+    const fn varint(&mut self, n: u64) {
+        let mut n = n;
+        loop {
+            let b = (n & 0x7F) as u8;
+            n >>= 7;
+            if n == 0 {
+                self.byte(b);
+                return;
+            }
+            self.byte(b | 0x80);
+        }
+    }
+
+    /// A `str`: its length, then its bytes
+    const fn name(&mut self, names: &[u8], name: NameRef) {
+        let (_, rest) = names.split_at(name.offset as usize);
+        let (bytes, _) = rest.split_at(name.len as usize);
+        assert!(core::str::from_utf8(bytes).is_ok(), "name is not UTF-8");
+        self.varint(bytes.len() as u64);
+        let mut i = 0;
+        while i < bytes.len() {
+            self.byte(bytes[i]);
+            i += 1;
+        }
+    }
+}
+
+impl<const METHODS: usize, const NAMES: usize, T: Serialize> Serialize
+    for FlatInterface<METHODS, NAMES, T>
+{
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error;
+        let name = |n| name_str(&self.names, n).ok_or_else(|| S::Error::custom("bad name"));
+        let mut s = serializer.serialize_struct("FlatInterface", 5)?;
+        s.serialize_field("version", &self.version)?;
+        s.serialize_field("wire_version", &self.wire_version)?;
+        s.serialize_field("name", name(self.name)?)?;
+        s.serialize_field(
+            "methods",
+            &Methods {
+                names: &self.names,
+                methods: &self.methods,
+            },
+        )?;
+        s.serialize_field("table", &self.table)?;
+        s.end()
+    }
+}
+
+/// Serializes methods with their names in place
+struct Methods<'a> {
+    names: &'a [u8],
+    methods: &'a [FlatMethod],
+}
+
+impl Serialize for Methods<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.methods.iter().map(|m| MethodSer {
+            names: self.names,
+            method: m,
+        }))
+    }
+}
+
+struct MethodSer<'a> {
+    names: &'a [u8],
+    method: &'a FlatMethod,
+}
+
+impl Serialize for MethodSer<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error;
+        let name =
+            name_str(self.names, self.method.name).ok_or_else(|| S::Error::custom("bad name"))?;
+        let mut s = serializer.serialize_struct("FlatMethod", 3)?;
+        s.serialize_field("name", name)?;
+        s.serialize_field("rqst", &self.method.rqst)?;
+        s.serialize_field("resp", &self.method.resp)?;
+        s.end()
+    }
+}
+
+#[cfg(feature = "std")]
+mod decode {
+    //! Decoding flat interfaces into owned schemas
+
+    use postcard_schema::{
+        Key, Options, Schema,
+        key::OwnedItem,
+        schema::OwnedDataModelType,
+        table::{OwnedSchemaTable, RawOwnedSchemaTable, TableError, TableLimits},
+    };
+    use serde::{Deserialize, Serialize};
+
+    use super::*;
+    use crate::wire::WireError;
+
+    /// Errors when decoding a flat interface
+    #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+    #[non_exhaustive]
+    pub enum DecodeError {
+        /// The [`FLAT_VERSION`] is not supported
+        #[error("unsupported flat interface version {0}")]
+        UnsupportedVersion(u32),
+        /// The wire version, which says how keys are computed, is not supported
+        #[error("unsupported wire version {0}")]
+        UnsupportedWireVersion(u8),
+        /// A method's type index is past the end of the table's nodes
+        #[error("node index {0} is out of range")]
+        BadNode(u32),
+        /// A method's type index is a node that isn't one of the table's roots
+        #[error("node {0} is not a root")]
+        NotARoot(u32),
+        /// A name was out of range, or not UTF-8
+        #[error("bad name {0:?}")]
+        BadName(NameRef),
+        /// The table is not valid, or exceeds the limits
+        #[error("bad schema table: {0}")]
+        Table(#[from] TableError),
+    }
+
+    /// An owned version of [`MethodInfo`](crate::interface::MethodInfo)
     #[derive(Debug, Clone, PartialEq)]
     pub struct OwnedMethodInfo {
         pub name: String,
@@ -903,215 +359,202 @@ mod decode {
     #[derive(Debug, Clone, PartialEq)]
     pub struct OwnedInterfaceInfo {
         pub name: String,
+        pub wire_version: u8,
         pub max_request_size: Option<usize>,
         pub max_response_size: Option<usize>,
         pub methods: Vec<OwnedMethodInfo>,
     }
 
-    /// A borrowed view of a [`FlatInterface`] of any size
+    /// A method of an [`OwnedFlatInterface`]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Schema)]
+    pub struct OwnedFlatMethod {
+        /// The method's name
+        pub name: String,
+        /// Index of the request type in `table.nodes()`
+        pub rqst: u32,
+        /// Index of the response type in `table.nodes()`
+        pub resp: u32,
+    }
+
+    /// An owned [`FlatInterface`], such as one received as flat bytes
     ///
-    /// This is useful for decoding a flattened interface that was read out of
-    /// a binary, where the const parameters are not known statically.
-    #[derive(Debug, Clone, Copy)]
-    pub struct FlatInterfaceRef<'a> {
+    /// This has the same encoding as [`FlatInterface`], so flat bytes can be
+    /// read with `postcard::from_bytes`. That validates the table, but not the
+    /// versions or the indices, which [`OwnedFlatInterface::decode()`] checks.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Schema)]
+    pub struct OwnedFlatInterface {
+        /// Should be [`FLAT_VERSION`]
         pub version: u32,
-        pub name: NameRef,
-        pub max_request_size: Option<u32>,
-        pub max_response_size: Option<u32>,
-        pub methods: &'a [FlatMethod],
-        pub nodes: &'a [FlatNode],
-        pub children: &'a [u32],
-        pub names: &'a [u8],
+        /// Should be a [`WIRE_VERSION`] we know how to compute keys for
+        pub wire_version: u8,
+        /// The interface's name
+        pub name: String,
+        /// The methods, in interface order
+        pub methods: Vec<OwnedFlatMethod>,
+        /// Every request and response type
+        pub table: OwnedSchemaTable,
     }
 
-    impl<const M: usize, const N: usize, const C: usize, const S: usize> FlatInterface<M, N, C, S> {
-        /// A borrowed view of this interface
-        pub fn as_ref(&self) -> FlatInterfaceRef<'_> {
-            FlatInterfaceRef {
-                version: self.version,
-                name: self.name,
-                max_request_size: self.max_request_size,
-                max_response_size: self.max_response_size,
-                methods: &self.methods,
-                nodes: &self.nodes,
-                children: &self.children,
-                names: &self.names,
-            }
-        }
-    }
+    impl<
+        const METHODS: usize,
+        const NAMES: usize,
+        const ROOTS: usize,
+        const NODES: usize,
+        const CHILDREN: usize,
+        const VARIANTS: usize,
+        const FIELDS: usize,
+        const NAME_BYTES: usize,
+    >
+        TryFrom<
+            &FlatInterface<
+                METHODS,
+                NAMES,
+                SchemaTable<ROOTS, NODES, CHILDREN, VARIANTS, FIELDS, NAME_BYTES>,
+            >,
+        > for OwnedFlatInterface
+    {
+        type Error = DecodeError;
 
-    impl FlatInterfaceRef<'_> {
-        /// Converts back into an owned interface description.
-        pub fn decode(&self) -> Result<OwnedInterfaceInfo, DecodeError> {
-            if self.version != FLAT_VERSION {
-                return Err(DecodeError::UnsupportedVersion(self.version));
-            }
-            let methods = self
+        fn try_from(
+            f: &FlatInterface<
+                METHODS,
+                NAMES,
+                SchemaTable<ROOTS, NODES, CHILDREN, VARIANTS, FIELDS, NAME_BYTES>,
+            >,
+        ) -> Result<Self, DecodeError> {
+            let name = |n| {
+                f.name_str(n)
+                    .map(String::from)
+                    .ok_or(DecodeError::BadName(n))
+            };
+            let methods = f
                 .methods
                 .iter()
                 .map(|m| {
-                    Ok(OwnedMethodInfo {
-                        name: self.name(m.name)?,
-                        key: Key::from_bytes(m.key),
-                        req_schema: self.ty(self.root(m.rqst)?)?,
-                        resp_schema: self.ty(self.root(m.resp)?)?,
+                    Ok(OwnedFlatMethod {
+                        name: name(m.name)?,
+                        rqst: m.rqst,
+                        resp: m.resp,
                     })
                 })
                 .collect::<Result<_, DecodeError>>()?;
+            Ok(Self {
+                version: f.version,
+                wire_version: f.wire_version,
+                name: name(f.name)?,
+                methods,
+                table: RawOwnedSchemaTable::from(f.table.as_table_ref()).validate()?,
+            })
+        }
+    }
+
+    impl<
+        const METHODS: usize,
+        const NAMES: usize,
+        const ROOTS: usize,
+        const NODES: usize,
+        const CHILDREN: usize,
+        const VARIANTS: usize,
+        const FIELDS: usize,
+        const NAME_BYTES: usize,
+    >
+        FlatInterface<
+            METHODS,
+            NAMES,
+            SchemaTable<ROOTS, NODES, CHILDREN, VARIANTS, FIELDS, NAME_BYTES>,
+        >
+    {
+        /// Decodes this interface, with the default [`TableLimits`]
+        ///
+        /// Panics if the table is out of bounds, which can't happen for one
+        /// built by this crate.
+        pub fn decode(&self) -> Result<OwnedInterfaceInfo, DecodeError> {
+            self.decode_with_limits(&TableLimits::default())
+        }
+
+        /// Decodes this interface, bounding the decoded schemas with `limits`
+        pub fn decode_with_limits(
+            &self,
+            limits: &TableLimits,
+        ) -> Result<OwnedInterfaceInfo, DecodeError> {
+            OwnedFlatInterface::try_from(self)?.decode_with_limits(limits)
+        }
+    }
+
+    impl OwnedFlatInterface {
+        /// Checks and decodes this interface, with the default [`TableLimits`]
+        pub fn decode(&self) -> Result<OwnedInterfaceInfo, DecodeError> {
+            self.decode_with_limits(&TableLimits::default())
+        }
+
+        /// Checks and decodes this interface, bounding the decoded schemas with
+        /// `limits`
+        ///
+        /// Every method's types must be roots of the table. Keys are recomputed
+        /// from the names and schemas.
+        pub fn decode_with_limits(
+            &self,
+            limits: &TableLimits,
+        ) -> Result<OwnedInterfaceInfo, DecodeError> {
+            if self.version != FLAT_VERSION {
+                return Err(DecodeError::UnsupportedVersion(self.version));
+            }
+            if self.wire_version != WIRE_VERSION {
+                return Err(DecodeError::UnsupportedWireVersion(self.wire_version));
+            }
+
+            let types = self.table.decode_with_limits(limits)?;
+            // Each root's position, by node index
+            let mut by_node = vec![None; self.table.nodes().len()];
+            for (pos, &node) in self.table.roots().iter().enumerate() {
+                by_node[node as usize] = Some(pos);
+            }
+            let ty = |node: u32| -> Result<&OwnedDataModelType, DecodeError> {
+                let slot = by_node
+                    .get(node as usize)
+                    .ok_or(DecodeError::BadNode(node))?;
+                slot.map(|pos| &types[pos])
+                    .ok_or(DecodeError::NotARoot(node))
+            };
+
+            let options = Options::DEFAULT.with_max_len(true);
+            let mut methods = Vec::with_capacity(self.methods.len());
+            for m in &self.methods {
+                let req = ty(m.rqst)?;
+                let resp = ty(m.resp)?;
+                let key = Key::new_owned(
+                    &options,
+                    &[
+                        OwnedItem::String(&m.name),
+                        OwnedItem::Schema(req),
+                        OwnedItem::Schema(resp),
+                    ],
+                );
+                methods.push(OwnedMethodInfo {
+                    name: m.name.clone(),
+                    key,
+                    req_schema: req.clone(),
+                    resp_schema: resp.clone(),
+                });
+            }
+
             Ok(OwnedInterfaceInfo {
-                name: self.name(self.name)?,
-                max_request_size: self.max_request_size.map(|n| n as usize),
-                max_response_size: self.max_response_size.map(|n| n as usize),
+                name: self.name.clone(),
+                wire_version: self.wire_version,
+                max_request_size: max_body(methods.iter().map(|m| &m.req_schema)),
+                max_response_size: max_body(methods.iter().map(|m| &m.resp_schema)),
                 methods,
             })
         }
+    }
 
-        fn name(&self, n: NameRef) -> Result<String, DecodeError> {
-            let start = n.offset as usize;
-            let bytes = start
-                .checked_add(n.len as usize)
-                .and_then(|end| self.names.get(start..end))
-                .ok_or(DecodeError::BadName(n))?;
-            let s = core::str::from_utf8(bytes).map_err(|_| DecodeError::BadName(n))?;
-            Ok(s.to_string())
+    /// The largest body, as `INTERFACE_INFO` calculates it: at least the size
+    /// of a `WireError`, and `None` if any type is unbounded
+    fn max_body<'a>(tys: impl Iterator<Item = &'a OwnedDataModelType>) -> Option<usize> {
+        let mut max = WireError::SCHEMA.max_size()?;
+        for t in tys {
+            max = max.max(t.max_size()?);
         }
-
-        /// Checks a method's reference to a node.
-        fn root(&self, idx: u32) -> Result<usize, DecodeError> {
-            let idx = idx as usize;
-            if idx < self.nodes.len() {
-                Ok(idx)
-            } else {
-                Err(DecodeError::MissingNode(idx))
-            }
-        }
-
-        /// Checks a node's reference to a child, which must be before it.
-        fn child(&self, parent: usize, child: u32) -> Result<usize, DecodeError> {
-            let child = child as usize;
-            if child < parent {
-                Ok(child)
-            } else {
-                Err(DecodeError::BadReference { parent, child })
-            }
-        }
-
-        /// Checks a node's span of children.
-        fn span(&self, parent: usize, span: Span) -> Result<Vec<usize>, DecodeError> {
-            let start = span.start as usize;
-            start
-                .checked_add(span.len as usize)
-                .and_then(|end| self.children.get(start..end))
-                .ok_or(DecodeError::BadSpan(span))?
-                .iter()
-                .map(|&c| self.child(parent, c))
-                .collect()
-        }
-
-        /// Decodes the type at node `idx`, which must be in bounds.
-        fn ty(&self, idx: usize) -> Result<OwnedDataModelType, DecodeError> {
-            use OwnedDataModelType as T;
-            let max = |n: Option<u32>| n.map(|n| n as usize);
-            Ok(match self.nodes[idx] {
-                FlatNode::Bool => T::Bool,
-                FlatNode::I8 => T::I8,
-                FlatNode::U8 => T::U8,
-                FlatNode::I16 => T::I16,
-                FlatNode::I32 => T::I32,
-                FlatNode::I64 => T::I64,
-                FlatNode::I128 => T::I128,
-                FlatNode::U16 => T::U16,
-                FlatNode::U32 => T::U32,
-                FlatNode::U64 => T::U64,
-                FlatNode::U128 => T::U128,
-                FlatNode::F32 => T::F32,
-                FlatNode::F64 => T::F64,
-                FlatNode::Char => T::Char,
-                FlatNode::String { max_len } => T::String {
-                    max_len: max(max_len),
-                },
-                FlatNode::ByteArray { max_len } => T::ByteArray {
-                    max_len: max(max_len),
-                },
-                FlatNode::Option { inner } => {
-                    T::Option(Box::new(self.ty(self.child(idx, inner)?)?))
-                }
-                FlatNode::Unit => T::Unit,
-                FlatNode::Seq { element, max_len } => T::Seq {
-                    element: Box::new(self.ty(self.child(idx, element)?)?),
-                    max_len: max(max_len),
-                },
-                FlatNode::Tuple { elems } => T::Tuple(self.tys(idx, elems)?),
-                FlatNode::Map { key, val, max_len } => T::Map {
-                    key: Box::new(self.ty(self.child(idx, key)?)?),
-                    val: Box::new(self.ty(self.child(idx, val)?)?),
-                    max_len: max(max_len),
-                },
-                FlatNode::Struct { name, data } => T::Struct {
-                    name: self.name(name)?.into(),
-                    data: self.data(self.child(idx, data)?)?,
-                },
-                FlatNode::Enum { name, variants } => T::Enum {
-                    name: self.name(name)?.into(),
-                    variants: self
-                        .span(idx, variants)?
-                        .into_iter()
-                        .map(|v| self.variant(v))
-                        .collect::<Result<_, _>>()?,
-                },
-                node @ (FlatNode::Variant { .. }
-                | FlatNode::Field { .. }
-                | FlatNode::DataUnit
-                | FlatNode::DataNewtype { .. }
-                | FlatNode::DataTuple { .. }
-                | FlatNode::DataStruct { .. }) => {
-                    return Err(DecodeError::UnexpectedNode { idx, node });
-                }
-            })
-        }
-
-        fn tys(&self, parent: usize, span: Span) -> Result<Box<[OwnedDataModelType]>, DecodeError> {
-            self.span(parent, span)?
-                .into_iter()
-                .map(|c| self.ty(c))
-                .collect()
-        }
-
-        fn variant(&self, idx: usize) -> Result<OwnedVariant, DecodeError> {
-            match self.nodes[idx] {
-                FlatNode::Variant { name, data } => Ok(OwnedVariant {
-                    name: self.name(name)?.into(),
-                    data: self.data(self.child(idx, data)?)?,
-                }),
-                node => Err(DecodeError::UnexpectedNode { idx, node }),
-            }
-        }
-
-        fn data(&self, idx: usize) -> Result<OwnedData, DecodeError> {
-            Ok(match self.nodes[idx] {
-                FlatNode::DataUnit => OwnedData::Unit,
-                FlatNode::DataNewtype { inner } => {
-                    OwnedData::Newtype(Box::new(self.ty(self.child(idx, inner)?)?))
-                }
-                FlatNode::DataTuple { elems } => OwnedData::Tuple(self.tys(idx, elems)?),
-                FlatNode::DataStruct { fields } => OwnedData::Struct(
-                    self.span(idx, fields)?
-                        .into_iter()
-                        .map(|f| self.field(f))
-                        .collect::<Result<_, _>>()?,
-                ),
-                node => return Err(DecodeError::UnexpectedNode { idx, node }),
-            })
-        }
-
-        fn field(&self, idx: usize) -> Result<OwnedNamedField, DecodeError> {
-            match self.nodes[idx] {
-                FlatNode::Field { name, ty } => Ok(OwnedNamedField {
-                    name: self.name(name)?.into(),
-                    ty: self.ty(self.child(idx, ty)?)?,
-                }),
-                node => Err(DecodeError::UnexpectedNode { idx, node }),
-            }
-        }
+        Some(max)
     }
 }
