@@ -297,7 +297,9 @@ impl<'rqst> RequestRaw<'rqst> {
 
     /// The request's body, after the header
     pub fn body(&self) -> &[u8] {
-        &self.frame[wire::HEADER_LEN..]
+        // `from_frame` checked the length, but the optimizer can't see that,
+        // so this avoids a panic path where it's inlined.
+        self.frame.get(wire::HEADER_LEN..).unwrap_or_default()
     }
 }
 

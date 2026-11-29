@@ -1,4 +1,4 @@
-use core::{fmt::Debug, ops::Range};
+use core::fmt::Debug;
 
 use postcard_schema::{Schema, key::Key};
 
@@ -46,6 +46,9 @@ pub enum ClientError {
     /// The response has a well-formed header of a known [`WireVersion`] other
     /// than the request's, but is not a version mismatch reply (see
     /// [`ClientError::ServerVersionMismatch`]).
+    ///
+    /// Without the `legacy-keys` feature, a client only speaks
+    /// [`WireVersion::CURRENT`], and any reply in another version is this.
     #[error("the response used wire version {0:?}, but is not a version mismatch reply")]
     ResponseUnexpectedVersion(WireVersion),
     #[error("the response has an unexpected `Operation`")]
@@ -62,6 +65,9 @@ pub enum ClientError {
     /// Only returned for a confirmed version mismatch reply: an error response
     /// with our sequence number (or `0`), the error key of that version, and
     /// exactly a [`WireError::SERVER_VERSION_MISMATCH`] body.
+    ///
+    /// Only returned with the `legacy-keys` feature, as only then can the
+    /// client speak another version.
     #[error("the server does not speak the request's wire version, and replied with {0:?}")]
     ServerVersionMismatch(WireVersion),
     /// The client can't make a key for the selected [`WireVersion`], e.g.
@@ -92,10 +98,11 @@ pub enum VersionSelect {
     /// [`VersionSelect::Fixed`] once a response shows which version the
     /// server speaks.
     ///
-    /// Only a confirmed version mismatch reply triggers this. Without a key for
-    /// the server's version (`V1` without `legacy-keys`), the request can't be
-    /// sent again and [`ClientError::ServerVersionMismatch`] is returned,
-    /// leaving the `VersionSelect` as `Auto`.
+    /// Only a confirmed version mismatch reply triggers this.
+    ///
+    /// Without the `legacy-keys` feature the client has no other keys, so
+    /// `Auto` sends every request with [`WireVersion::CURRENT`], like
+    /// `Fixed(WireVersion::CURRENT)`.
     ///
     /// Sending the request again is safe, as servers reject a request with the
     /// wrong version before dispatching it.
@@ -232,6 +239,9 @@ pub trait Backend {
     /// the keys of a [`FlatInterface`] are for its `wire_version`. The
     /// [`Backend::version_select`] is not used or updated.
     ///
+    /// Without the `legacy-keys` feature, only [`WireVersion::CURRENT`] is
+    /// spoken, and other versions fail with [`ClientError::NoKeyForVersion`].
+    ///
     /// [`FlatInterface`]: crate::flat::FlatInterface
     fn send_then_receive_raw_versioned<'resp>(
         &'resp mut self,
@@ -239,15 +249,17 @@ pub trait Backend {
         key: Key,
         rqst_body: &[u8],
     ) -> Result<RawResponse<'resp>, ClientIoError<<Self::Io as Io>::Error>> {
-        let (hedr, body) = exchange_once(&mut *self, version, key, None, &|buf: &mut [u8]| {
+        if !cfg!(feature = "legacy-keys") && version != WireVersion::CURRENT {
+            return Err(ClientError::NoKeyForVersion(version).into());
+        }
+        exchange_once(self, version, key, None, &|buf: &mut [u8]| {
             buf.get_mut(..rqst_body.len())
                 .ok_or(ClientError::RequestSerialize(
                     postcard::SerializerError::PushError(postcard::BufferFull),
                 ))?
                 .copy_from_slice(rqst_body);
             Ok(rqst_body.len())
-        })?;
-        response_in(self, hedr, body)
+        })
     }
 }
 
@@ -291,26 +303,30 @@ where
     let version = match backend.version_select().map(|s| *s) {
         None => WireVersion::CURRENT,
         Some(VersionSelect::Fixed(v)) => v,
+        #[cfg(feature = "legacy-keys")]
         Some(VersionSelect::Auto) => {
-            let (hedr, body) = exchange_auto(&mut *backend, key_for, max_resp_frame, &write_body)?;
-            return response_in(backend, hedr, body);
+            return exchange_auto(backend, key_for, max_resp_frame, &write_body);
         }
+        // Without V1 keys, `Auto` can only send `CURRENT`.
+        #[cfg(not(feature = "legacy-keys"))]
+        Some(VersionSelect::Auto) => WireVersion::CURRENT,
     };
     let key = key_for(version).ok_or(ClientError::NoKeyForVersion(version))?;
-    let (hedr, body) = exchange_once(&mut *backend, version, key, max_resp_frame, &write_body)?;
-    response_in(backend, hedr, body)
+    exchange_once(backend, version, key, max_resp_frame, &write_body)
 }
 
 /// A response header, and the range of the response buffer holding the body
-type Found = (Header, Range<usize>);
+#[cfg(feature = "legacy-keys")]
+type Found = (Header, core::ops::Range<usize>);
 
 /// [`exchange`] for [`VersionSelect::Auto`]
-fn exchange_auto<B, K, F>(
-    backend: &mut B,
+#[cfg(feature = "legacy-keys")]
+fn exchange_auto<'resp, B, K, F>(
+    backend: &'resp mut B,
     key_for: K,
     max_resp_frame: Option<usize>,
     write_body: &F,
-) -> Result<Found, ClientIoError<<B::Io as Io>::Error>>
+) -> Result<RawResponse<'resp>, ClientIoError<<B::Io as Io>::Error>>
 where
     B: Backend + ?Sized,
     K: Fn(WireVersion) -> Option<Key>,
@@ -319,10 +335,14 @@ where
     let first = WireVersion::CURRENT;
     let key = key_for(first).ok_or(ClientError::NoKeyForVersion(first))?;
 
-    match exchange_once(&mut *backend, first, key, max_resp_frame, write_body) {
+    // The first response is found again after `set_version`, from its body's
+    // length: frames are always at the start of the response buffer.
+    let first_try = exchange_once(&mut *backend, first, key, max_resp_frame, write_body)
+        .map(|resp| -> Found { (resp.hedr, HEADER_LEN..HEADER_LEN + resp.body.len()) });
+    match first_try {
         Ok(found) => {
             set_version(backend, first);
-            Ok(found)
+            response_in(backend, found)
         }
         Err(ClientIoError::Client(ClientError::ServerVersionMismatch(server))) => {
             let Some(key) = key_for(server) else {
@@ -343,10 +363,10 @@ where
 
 /// The response with header `hedr`, and its body at `body` in the response
 /// buffer
+#[cfg(feature = "legacy-keys")]
 fn response_in<'resp, B: Backend + ?Sized>(
     backend: &'resp mut B,
-    hedr: Header,
-    body: Range<usize>,
+    (hedr, body): Found,
 ) -> Result<RawResponse<'resp>, ClientIoError<<B::Io as Io>::Error>> {
     let (storage, _) = backend.parts();
     let resp_buf: &'resp [u8] = storage.buffers().resp_buf;
@@ -357,6 +377,7 @@ fn response_in<'resp, B: Backend + ?Sized>(
 }
 
 /// Resolves a [`VersionSelect::Auto`]
+#[cfg(feature = "legacy-keys")]
 fn set_version<B: Backend + ?Sized>(backend: &mut B, version: WireVersion) {
     if let Some(select) = backend.version_select() {
         *select = VersionSelect::Fixed(version);
@@ -369,13 +390,13 @@ fn set_version<B: Backend + ?Sized>(backend: &mut B, version: WireVersion) {
 /// number of bytes used.
 ///
 /// Sent with `version` and `key`, ignoring the [`VersionSelect`].
-fn exchange_once<B, F>(
-    backend: &mut B,
+fn exchange_once<'resp, B, F>(
+    backend: &'resp mut B,
     version: WireVersion,
     key: Key,
     max_resp_frame: Option<usize>,
     write_body: &F,
-) -> Result<Found, ClientIoError<<B::Io as Io>::Error>>
+) -> Result<RawResponse<'resp>, ClientIoError<<B::Io as Io>::Error>>
 where
     B: Backend + ?Sized,
     F: Fn(&mut [u8]) -> Result<usize, ClientError> + ?Sized,
@@ -405,14 +426,14 @@ where
 /// This is generic only over the [`Io`], not the [`Backend`], method, or
 /// [`Storage`], so one copy is shared by every method (and interface) of a
 /// client using the same `Io` type.
-fn exchange_frame<I>(
+fn exchange_frame<'resp, I>(
     io: &mut I,
     hedr_rqst: &Header,
     rqst_buf: &mut [u8],
     body_len: usize,
-    resp_buf: &mut [u8],
+    resp_buf: &'resp mut [u8],
     max_resp_frame: Option<usize>,
-) -> Result<Found, ClientIoError<I::Error>>
+) -> Result<RawResponse<'resp>, ClientIoError<I::Error>>
 where
     I: Io + ?Sized,
 {
@@ -422,16 +443,23 @@ where
     let used = &rqst_buf[..HEADER_LEN + body_len];
 
     // Exchange...
-    let (hedr_resp, len) = send_then_receive_reply(io, hedr_rqst, used, resp_buf, max_resp_frame)?;
+    let (hedr_resp, len) =
+        send_then_receive_reply(io, hedr_rqst, used, &mut *resp_buf, max_resp_frame)?;
 
     // DESERIALIZE INCOMING
-    let body = HEADER_LEN..len;
+    let resp_buf: &'resp [u8] = resp_buf;
+    let body = resp_buf
+        .get(HEADER_LEN..len)
+        .ok_or(ClientError::ResponseOutsideBuffer)?;
     if hedr_resp.op == Operation::ErrorResponse {
-        let err = take_body::<WireError>(&resp_buf[body])?;
+        let err = take_body::<WireError>(body)?;
         return Err(ClientError::Server(err).into());
     }
 
-    Ok((hedr_resp, body))
+    Ok(RawResponse {
+        hedr: hedr_resp,
+        body,
+    })
 }
 
 /// How many replies to earlier requests are skipped while waiting for the
@@ -487,11 +515,22 @@ pub(crate) fn read_response_header<'a>(
     // Check that response header matches all the qualities that we
     // expect...
 
+    // Without `legacy-keys`, a client only speaks `WireVersion::CURRENT`,
+    // so a reply in any other version is unexpected.
+    #[cfg(not(feature = "legacy-keys"))]
+    let version = WireVersion::CURRENT;
+    #[cfg(not(feature = "legacy-keys"))]
+    if hedr_resp.version != version {
+        return Err(ClientError::ResponseUnexpectedVersion(hedr_resp.version));
+    }
+
     // A server that doesn't speak our version replies with a
     // `SERVER_VERSION_MISMATCH` error in its own version. `read_from_any`
     // only returns known versions, and only a confirmed mismatch reply is
     // reported as such.
+    #[cfg(feature = "legacy-keys")]
     let version = hedr_resp.version;
+    #[cfg(feature = "legacy-keys")]
     if version != hedr_rqst.version {
         let is_mismatch = hedr_resp.op == Operation::ErrorResponse
             && (hedr_resp.seqno == hedr_rqst.seqno || hedr_resp.seqno == 0)

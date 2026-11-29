@@ -7,7 +7,7 @@ use postcard_schema::{Schema, key::Key, schema::DataModelType};
 pub use postcard_schema::{impl_schema_table, schema_table_type};
 
 use crate::{
-    Request, RequestRaw,
+    Request,
     interface::{InterfaceInfo, Method, MethodInfo},
     io::server::ServerError,
     wire::{HEADER_LEN, Header, Operation},
@@ -149,7 +149,8 @@ pub const fn extract_keys<const N: usize>(infos: &[MethodInfo]) -> [Key; N] {
 /// has been selected to be dispatched to.
 #[inline]
 pub fn process_method_request<'rqst, 'resp, 'out, M: Method, F>(
-    rqst_raw: &'rqst RequestRaw<'_>,
+    hedr: &Header,
+    body: &'rqst [u8],
     out: &'out mut [u8],
     func: F,
 ) -> Result<&'out [u8], ServerError>
@@ -162,9 +163,6 @@ where
     // function, rather than based on something passed in like 'rqst or 'resp.
     F: for<'here> FnOnce(Request<'here, M::Request<'rqst>>) -> M::Response<'resp>,
 {
-    let hedr = rqst_raw.hedr();
-    let body = rqst_raw.body();
-
     // Deserialize
     let (body, rest): (M::Request<'_>, _) =
         postcard::take_from_bytes(body).map_err(ServerError::RequestBodyDeserialize)?;

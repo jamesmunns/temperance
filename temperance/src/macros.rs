@@ -230,7 +230,10 @@ macro_rules! interface {
                     // patterns can compile to a byte-wise decision tree, which is
                     // less performant at the time of writing. Using `match` instead
                     // of a list of `ifs` seems to make no code size difference.
-                    let key = u64::from_le_bytes(req_raw.hedr().key.to_bytes());
+                    // The header and body are found once, rather than in each arm.
+                    let hedr = req_raw.hedr();
+                    let body = req_raw.body();
+                    let key = u64::from_le_bytes(hedr.key.to_bytes());
                     $(
                         $(#[cfg($mthd_cfg)])?
                         {
@@ -240,7 +243,8 @@ macro_rules! interface {
                             if key == KEY {
                                 return ::core::ops::ControlFlow::Break(
                                     $crate::__private::process_method_request::<methods::$mthd, _>(
-                                        req_raw,
+                                        hedr,
+                                        body,
                                         output,
                                         |rqst| <Self as Server>::$mthd(self, rqst)
                                     )

@@ -197,9 +197,10 @@ impl WireError {
     /// The key of error responses for [`WireVersion::V1`]
     ///
     /// A fixed value: `Key::for_path::<WireError>("error")` of
-    /// postcard-schema-ng 0.4, which used the default options. It is always
-    /// available, so a client can confirm a `V1` server's version mismatch
-    /// reply without the `legacy-keys` feature.
+    /// postcard-schema-ng 0.4, which used the default options.
+    ///
+    /// It's a literal, so it doesn't need the `legacy-keys` feature to
+    /// compute, but only `legacy-keys` clients use it.
     pub const KEY_V1: Key = Key::from_bytes([155, 78, 97, 158, 158, 77, 205, 58]);
 
     /// The key of error responses for the given version

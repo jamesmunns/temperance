@@ -360,22 +360,30 @@ fn default_new_server() {
 #[test]
 fn default_old_server() {
     let (mut c, sent) = client(Server::Old, None);
-    // The V1 error key is always known, so this is confirmed even
-    // without `legacy-keys`
-    assert_eq!(
-        double(&mut c, 21),
-        Err(ClientIoError::Client(ClientError::ServerVersionMismatch(
-            WireVersion::V1
-        )))
-    );
+    // Only a `legacy-keys` client confirms the mismatch reply. Without it, any
+    // reply in another version is unexpected.
+    let expected = if cfg!(feature = "legacy-keys") {
+        ClientError::ServerVersionMismatch(WireVersion::V1)
+    } else {
+        ClientError::ResponseUnexpectedVersion(WireVersion::V1)
+    };
+    assert_eq!(double(&mut c, 21), Err(ClientIoError::Client(expected)));
     assert_eq!(*sent.borrow(), [2]);
 }
+
+/// What `Auto` becomes once a `V2` server has replied: resolved with
+/// `legacy-keys`, and left as is without it, where it means `CURRENT`
+const AUTO_AFTER_V2: VersionSelect = if cfg!(feature = "legacy-keys") {
+    VersionSelect::Fixed(WireVersion::V2)
+} else {
+    VersionSelect::Auto
+};
 
 #[test]
 fn auto_new_server() {
     let (mut c, sent) = client(Server::New, Some(VersionSelect::Auto));
     assert_eq!(double(&mut c, 21), Ok(42));
-    assert_eq!(c.select, Some(VersionSelect::Fixed(WireVersion::V2)));
+    assert_eq!(c.select, Some(AUTO_AFTER_V2));
     assert_eq!(double(&mut c, 2), Ok(4));
     assert_eq!(*sent.borrow(), [2, 2]);
 }
@@ -390,7 +398,7 @@ fn auto_new_server_error() {
             WireError::SERVER_UNKNOWN_METHOD
         )))
     );
-    assert_eq!(c.select, Some(VersionSelect::Fixed(WireVersion::V2)));
+    assert_eq!(c.select, Some(AUTO_AFTER_V2));
     assert_eq!(*sent.borrow(), [2]);
 }
 
@@ -528,12 +536,12 @@ mod no_legacy {
     #[test]
     fn auto_old_server() {
         let (mut c, sent) = client(Server::Old, Some(VersionSelect::Auto));
-        // Confirmed, but there is no V1 method key to retry with
+        // Without V1 keys, the old server's reply is just unexpected.
         assert_eq!(
             double(&mut c, 21),
-            Err(ClientIoError::Client(ClientError::ServerVersionMismatch(
-                WireVersion::V1
-            )))
+            Err(ClientIoError::Client(
+                ClientError::ResponseUnexpectedVersion(WireVersion::V1)
+            ))
         );
         assert_eq!(c.select, Some(VersionSelect::Auto));
         assert_eq!(*sent.borrow(), [2]);

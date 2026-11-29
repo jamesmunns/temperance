@@ -270,6 +270,7 @@ fn unexpected_v1() -> Result<u32, ClientIoError<()>> {
     ))
 }
 
+#[cfg(feature = "legacy-keys")]
 #[test]
 fn confirmed_version_mismatch() {
     let mismatch = Err(ClientIoError::Client(ClientError::ServerVersionMismatch(
@@ -284,6 +285,40 @@ fn confirmed_version_mismatch() {
         );
         assert_eq!(call(reply), mismatch);
     }
+}
+
+/// Without V1 keys, a mismatch reply is just a reply in another version
+#[cfg(not(feature = "legacy-keys"))]
+#[test]
+fn version_mismatch_without_legacy_keys() {
+    for seqno in [42, 0] {
+        let reply = v1_mismatch(
+            Operation::ErrorResponse,
+            seqno,
+            WireError::KEY_V1,
+            &mismatch_body(),
+        );
+        assert_eq!(call(reply), unexpected_v1());
+    }
+}
+
+/// Without V1 keys, a raw request in another version isn't sent
+#[cfg(not(feature = "legacy-keys"))]
+#[test]
+fn raw_v1_without_legacy_keys() {
+    let mut backend = TestBackend {
+        bufs: Bufs::new(),
+        io: FakeIo {
+            reply: Vec::new(),
+            stale: VecDeque::new(),
+        },
+    };
+    assert_eq!(
+        backend.send_then_receive_raw_versioned(WireVersion::V1, DOUBLE, &[21]),
+        Err(ClientIoError::Client(ClientError::NoKeyForVersion(
+            WireVersion::V1
+        )))
+    );
 }
 
 #[test]
