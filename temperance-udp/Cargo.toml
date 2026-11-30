@@ -1,6 +1,6 @@
 [package]
 name = "temperance-udp"
-version = "2.1.0"
+version = "3.0.0-rc.0"
 authors = ["James Munns <me@jamesmunns.com>"]
 edition = "2024"
 readme = "README.md"
@@ -14,7 +14,7 @@ keywords = [
 documentation = "https://docs.rs/temperance-udp/"
 
 [dependencies]
-temperance = { version = "2.1.0", path = "../temperance", features = ["std"] }
+temperance = { version = "3.0.0-rc.0", path = "../temperance", features = ["std"] }
 
 [features]
 # See `temperance`'s `legacy-keys`
