@@ -207,13 +207,18 @@ macro_rules! interface {
                 /// [`compose_interfaces!`]: crate::compose_interfaces
                 fn try_dispatch_one<'resp>(
                     &mut self,
-                    req_raw: RequestRaw<'_>,
+                    req_raw: &mut RequestRaw<'_>,
                     output: &'resp mut [u8],
                 ) -> $crate::io::server::Dispatched<'resp> {
                     // This block ensures that there are no key collisions in all methods
                     const _: () = assert!(
                         $crate::__private::assert_unique(keys::ALL_KEYS),
                         concat!("key collision in interface `", stringify!($mod_name), "`"),
+                    );
+                    // no method may alias with the error key.
+                    const _: () = assert!(
+                        !$crate::__private::contains_key(keys::ALL_KEYS, $crate::wire::WireError::KEY),
+                        concat!("a method of interface `", stringify!($mod_name), "` has the error key"),
                     );
 
                     // Dispatch based on the received key. We trampoline through a monomorphized
@@ -225,7 +230,10 @@ macro_rules! interface {
                     // patterns can compile to a byte-wise decision tree, which is
                     // less performant at the time of writing. Using `match` instead
                     // of a list of `ifs` seems to make no code size difference.
-                    let key = u64::from_le_bytes(req_raw.hedr.key.to_bytes());
+                    // The header and body are found once, rather than in each arm.
+                    let hedr = req_raw.hedr();
+                    let body = req_raw.body();
+                    let key = u64::from_le_bytes(hedr.key.to_bytes());
                     $(
                         $(#[cfg($mthd_cfg)])?
                         {
@@ -235,7 +243,8 @@ macro_rules! interface {
                             if key == KEY {
                                 return ::core::ops::ControlFlow::Break(
                                     $crate::__private::process_method_request::<methods::$mthd, _>(
-                                        req_raw,
+                                        hedr,
+                                        body,
                                         output,
                                         |rqst| <Self as Server>::$mthd(self, rqst)
                                     )
@@ -252,7 +261,7 @@ macro_rules! interface {
                 /// the key didn't match.
                 fn dispatch_one<'resp>(
                     &mut self,
-                    req_raw: RequestRaw<'_>,
+                    req_raw: &mut RequestRaw<'_>,
                     output: &'resp mut [u8],
                 ) -> Result<&'resp [u8], $crate::ServerError> {
                     match self.try_dispatch_one(req_raw, output) {
@@ -386,7 +395,7 @@ macro_rules! compose_interfaces {
                 /// didn't match a method of any of the composed interfaces.
                 fn try_dispatch_one<'buf>(
                     &mut self,
-                    req_raw: $crate::RequestRaw<'_>,
+                    req_raw: &mut $crate::RequestRaw<'_>,
                     output: &'buf mut [u8],
                 ) -> $crate::io::server::Dispatched<'buf>;
 
@@ -394,7 +403,7 @@ macro_rules! compose_interfaces {
                 /// the key didn't match.
                 fn dispatch_one<'buf>(
                     &mut self,
-                    req_raw: $crate::RequestRaw<'_>,
+                    req_raw: &mut $crate::RequestRaw<'_>,
                     output: &'buf mut [u8],
                 ) -> Result<&'buf [u8], $crate::ServerError> {
                     match self.try_dispatch_one(req_raw, output) {
@@ -463,7 +472,7 @@ macro_rules! compose_interfaces {
             {
                 fn try_dispatch_one<'buf>(
                     &mut self,
-                    req_raw: $crate::RequestRaw<'_>,
+                    req_raw: &mut $crate::RequestRaw<'_>,
                     output: &'buf mut [u8],
                 ) -> $crate::io::server::Dispatched<'buf> {
                     // Check all the merged keys to make sure that none of the composed
@@ -471,6 +480,10 @@ macro_rules! compose_interfaces {
                     const _: () = assert!(
                         $crate::__private::assert_unique(keys::ALL_KEYS),
                         concat!("key collision in composite interface `", stringify!($mod_name), "`"),
+                    );
+                    const _: () = assert!(
+                        !$crate::__private::contains_key(keys::ALL_KEYS, $crate::wire::WireError::KEY),
+                        concat!("a method of composite interface `", stringify!($mod_name), "` has the error key"),
                     );
 
                     $(
@@ -670,6 +683,9 @@ macro_rules! autobuffer {
 /// Asserts at compile time that an interface's [`WireVersion::V1`] keys are
 /// unique, with the `legacy-keys` feature. Does nothing without it.
 ///
+/// Also asserts that none of them is the V1 error key,
+/// [`WireError::KEY_V1`](crate::wire::WireError::KEY_V1).
+///
 /// A `legacy-keys` client could otherwise send a new method's v1 key to an old
 /// server that uses the same v1 key for a different method. This is a macro,
 /// rather than a function, so the `cfg` is checked against `temperance`'s
@@ -684,6 +700,14 @@ macro_rules! __assert_unique_v1 {
         const _: () = assert!(
             $crate::__private::assert_unique(&$keys),
             concat!("V1 key collision in interface `", stringify!($name), "`"),
+        );
+        const _: () = assert!(
+            !$crate::__private::contains_key(&$keys, $crate::wire::WireError::KEY_V1),
+            concat!(
+                "a method of interface `",
+                stringify!($name),
+                "` has the V1 error key"
+            ),
         );
     };
 }

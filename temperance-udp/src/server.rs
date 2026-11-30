@@ -14,7 +14,7 @@ use temperance::{
     ServerIoError,
     io::{
         Storage,
-        server::{Backend, Io, RawIoFrame},
+        server::{Backend, Io, ReceivedFrame},
     },
 };
 
@@ -48,15 +48,12 @@ impl Io for BoundUdpSocket {
     type Error = io::Error;
     type Meta = SocketAddr;
 
-    fn recv_one_frame_raw<'data>(
+    fn recv_one_frame_raw(
         &mut self,
-        incoming: &'data mut [u8],
-    ) -> Result<Option<RawIoFrame<'data, Self::Meta>>, ServerIoError<Self::Error>> {
+        incoming: &mut [u8],
+    ) -> Result<Option<ReceivedFrame<Self::Meta>>, ServerIoError<Self::Error>> {
         match self.0.recv_from(incoming) {
-            Ok((used, peer)) => Ok(Some(RawIoFrame {
-                meta: peer,
-                raw: &incoming[..used],
-            })),
+            Ok((len, peer)) => Ok(Some(ReceivedFrame { meta: peer, len })),
             Err(e) if is_timeout(&e) => Ok(None),
             Err(e) => Err(ServerIoError::Io(e)),
         }
@@ -64,10 +61,11 @@ impl Io for BoundUdpSocket {
 
     fn send_one_frame_raw(
         &mut self,
-        outgoing: RawIoFrame<'_, Self::Meta>,
+        meta: Self::Meta,
+        frame: &[u8],
     ) -> Result<(), ServerIoError<Self::Error>> {
         self.0
-            .send_to(outgoing.raw, outgoing.meta)
+            .send_to(frame, meta)
             .map(drop)
             .map_err(ServerIoError::Io)
     }

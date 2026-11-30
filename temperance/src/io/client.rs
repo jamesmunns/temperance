@@ -17,9 +17,9 @@ use crate::{
 #[derive(Debug, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ClientIoError<E> {
-    #[error("Experienced an error while performing protocol operations.")]
+    #[error("the frames exchanged were invalid or unexpected")]
     Client(#[from] ClientError),
-    #[error("Experienced an error with the underlying I/O layer while exchanging frames.")]
+    #[error("the `Io` failed while exchanging frames")]
     Io(#[source] E),
 }
 
@@ -37,24 +37,27 @@ pub enum ClientError {
     /// This includes a first byte that is not a known [`WireVersion`], as
     /// [`HeaderError::UnsupportedVersion`]. Nothing is claimed about the
     /// sender's version: the frame may just be garbage.
-    #[error("Received a response, but unable to deserialize a header from the (alleged) response")]
+    #[error("received a response, but failed to deserialize its header")]
     ResponseHeaderDeserialize(#[source] HeaderError),
-    #[error("Received a reasonable `Header`, but unable to deserialize the body of the request")]
+    #[error("deserialized the response header, but failed to deserialize the response body")]
     ResponseBodyDeserialize(#[source] crate::DeError),
-    #[error("Deserialized the response body, but the frame contained extra bytes after it")]
+    #[error("deserialized the response body, but the frame contained extra bytes after it")]
     ResponseBodyTrailingBytes,
     /// The response has a well-formed header of a known [`WireVersion`] other
     /// than the request's, but is not a version mismatch reply (see
     /// [`ClientError::ServerVersionMismatch`]).
-    #[error("The response used wire version {0:?}, but is not a version mismatch reply")]
+    ///
+    /// Without the `legacy-keys` feature, a client only speaks
+    /// [`WireVersion::CURRENT`], and any reply in another version is this.
+    #[error("the response used wire version {0:?}, but is not a version mismatch reply")]
     ResponseUnexpectedVersion(WireVersion),
-    #[error("The response contained an unexpected Operation field")]
+    #[error("the response has an unexpected `Operation`")]
     ResponseBadOperation,
-    #[error("The response contained an unexpected sequence number")]
+    #[error("the response has an unexpected sequence number")]
     ResponseBadSeqno,
-    #[error("The response contained an unexpected type tag `Key`")]
+    #[error("the response has an unexpected `Key`")]
     ResponseKeyMismatch,
-    #[error("The server was unable to serve the request, and replied with an error instead.")]
+    #[error("the server could not serve the request, and replied with {0}")]
     Server(WireError),
     /// The server rejected the request's [`WireVersion`], and replied with the
     /// contained version.
@@ -62,15 +65,20 @@ pub enum ClientError {
     /// Only returned for a confirmed version mismatch reply: an error response
     /// with our sequence number (or `0`), the error key of that version, and
     /// exactly a [`WireError::SERVER_VERSION_MISMATCH`] body.
-    #[error("The server does not speak the request's wire version, and replied with {0:?}")]
+    ///
+    /// Only returned with the `legacy-keys` feature, as only then can the
+    /// client speak another version.
+    #[error("the server does not speak the request's wire version, and replied with {0:?}")]
     ServerVersionMismatch(WireVersion),
     /// The client can't make a key for the selected [`WireVersion`], e.g.
     /// [`WireVersion::V1`] without the `legacy-keys` feature.
-    #[error("The client has no key for wire version {0:?}")]
+    #[error("the client has no key for wire version {0:?}")]
     NoKeyForVersion(WireVersion),
-    /// With [`VersionSelect::Auto`], the response body could not be found again
-    /// in the [`Storage`]'s response buffer. See [`Backend::version_select`].
-    #[error("The response body was not in the storage's response buffer")]
+    /// The response could not be found in the [`Storage`]'s response
+    /// buffer: the [`Io`] reported a frame longer than the buffer, or
+    /// [`Storage::buffers`] returned a shorter buffer when the response was read
+    /// back.
+    #[error("the response was not in the storage's response buffer")]
     ResponseOutsideBuffer,
 }
 
@@ -90,10 +98,11 @@ pub enum VersionSelect {
     /// [`VersionSelect::Fixed`] once a response shows which version the
     /// server speaks.
     ///
-    /// Only a confirmed version mismatch reply triggers this. Without a key for
-    /// the server's version (`V1` without `legacy-keys`), the request can't be
-    /// sent again and [`ClientError::ServerVersionMismatch`] is returned,
-    /// leaving the `VersionSelect` as `Auto`.
+    /// Only a confirmed version mismatch reply triggers this.
+    ///
+    /// Without the `legacy-keys` feature the client has no other keys, so
+    /// `Auto` sends every request with [`WireVersion::CURRENT`], like
+    /// `Fixed(WireVersion::CURRENT)`.
     ///
     /// Sending the request again is safe, as servers reject a request with the
     /// wrong version before dispatching it.
@@ -114,27 +123,38 @@ pub trait Io {
     ///
     /// `outgoing` contains a fully serialized header and body of the request.
     ///
-    /// On success, the portion of `incoming` containing a valid frame is
-    /// returned. This should contain both the header and body of the reply.
-    fn send_then_receive_raw_frames<'a>(
-        &mut self,
-        outgoing: &[u8],
-        incoming: &'a mut [u8],
-    ) -> Result<&'a [u8], Self::Error>;
-
-    /// Same as `send_then_receive_raw_frames()`, but also provides an optional
-    /// max response frame size hint.
+    /// The received frame, header and body, must be written to the start of
+    /// `incoming`. On success, its length is returned.
     ///
-    /// This can be used to cap the buffer provided to receive a response.
-    fn send_then_receive_raw_frames_hinted<'a>(
+    /// `max_resp_frame` is the largest response frame the request can get, or
+    /// `None` if unbounded. This can be used to cap the buffer provided to
+    /// receive a response.
+    fn send_then_receive_raw_frames(
         &mut self,
         outgoing: &[u8],
-        incoming: &'a mut [u8],
+        incoming: &mut [u8],
         max_resp_frame: Option<usize>,
-    ) -> Result<&'a [u8], Self::Error> {
-        let _ = max_resp_frame;
-        self.send_then_receive_raw_frames(outgoing, incoming)
-    }
+    ) -> Result<usize, Self::Error>;
+
+    /// Receive another frame, after the one received by
+    /// [`send_then_receive_raw_frames`](Io::send_then_receive_raw_frames)
+    /// turned out to be a reply to an earlier request.
+    ///
+    /// Transports that can be left holding a late reply, like UDP after a
+    /// timeout, receive the next frame here, so that the late reply is skipped.
+    /// As for [`send_then_receive_raw_frames`](Io::send_then_receive_raw_frames),
+    /// the frame is written to the start of `incoming`, and its length returned.
+    ///
+    /// Transports where a reply can't arrive after its exchange gave up,
+    /// like a blocking IPC call, return `Ok(None)`: no other frame can be
+    /// received, and the exchange fails with [`ClientError::ResponseBadSeqno`].
+    /// Returning `Ok(None)` from a transport that can hold late replies leaves
+    /// each later reply one request behind.
+    fn receive_raw_frame(
+        &mut self,
+        incoming: &mut [u8],
+        max_resp_frame: Option<usize>,
+    ) -> Result<Option<usize>, Self::Error>;
 }
 
 // TODO: "Backend" isn't a very meaningful name. Come up with a name that better
@@ -159,11 +179,6 @@ pub trait Backend {
 
     /// The [`VersionSelect`] used for typed requests, if the backend keeps one.
     /// `None` (the default) always uses [`WireVersion::CURRENT`].
-    ///
-    /// With [`VersionSelect::Auto`], the backend's [`Storage`] must return the
-    /// same buffers from every call to [`Storage::buffers`], as the response to
-    /// the first request is found again after the `VersionSelect` has been
-    /// updated.
     fn version_select(&mut self) -> Option<&mut VersionSelect> {
         None
     }
@@ -224,6 +239,9 @@ pub trait Backend {
     /// the keys of a [`FlatInterface`] are for its `wire_version`. The
     /// [`Backend::version_select`] is not used or updated.
     ///
+    /// Without the `legacy-keys` feature, only [`WireVersion::CURRENT`] is
+    /// spoken, and other versions fail with [`ClientError::NoKeyForVersion`].
+    ///
     /// [`FlatInterface`]: crate::flat::FlatInterface
     fn send_then_receive_raw_versioned<'resp>(
         &'resp mut self,
@@ -231,6 +249,9 @@ pub trait Backend {
         key: Key,
         rqst_body: &[u8],
     ) -> Result<RawResponse<'resp>, ClientIoError<<Self::Io as Io>::Error>> {
+        if !cfg!(feature = "legacy-keys") && version != WireVersion::CURRENT {
+            return Err(ClientError::NoKeyForVersion(version).into());
+        }
         exchange_once(self, version, key, None, &|buf: &mut [u8]| {
             buf.get_mut(..rqst_body.len())
                 .ok_or(ClientError::RequestSerialize(
@@ -282,26 +303,29 @@ where
     let version = match backend.version_select().map(|s| *s) {
         None => WireVersion::CURRENT,
         Some(VersionSelect::Fixed(v)) => v,
+        #[cfg(feature = "legacy-keys")]
         Some(VersionSelect::Auto) => {
-            return exchange_auto(backend, key_for, max_resp_frame, write_body);
+            return exchange_auto(backend, key_for, max_resp_frame, &write_body);
         }
+        // Without V1 keys, `Auto` can only send `CURRENT`.
+        #[cfg(not(feature = "legacy-keys"))]
+        Some(VersionSelect::Auto) => WireVersion::CURRENT,
     };
     let key = key_for(version).ok_or(ClientError::NoKeyForVersion(version))?;
     exchange_once(backend, version, key, max_resp_frame, &write_body)
 }
 
+/// A response header, and the range of the response buffer holding the body
+#[cfg(feature = "legacy-keys")]
+type Found = (Header, core::ops::Range<usize>);
+
 /// [`exchange`] for [`VersionSelect::Auto`]
-///
-/// If the first attempt succeeds, its response can't be returned directly: the
-/// borrow of `backend` would then have to last for `'resp` on every path,
-/// including the one that sends the request again (a known limitation of the
-/// borrow checker). Instead, the response body's position in the response
-/// buffer is recorded, and found again with a new borrow.
+#[cfg(feature = "legacy-keys")]
 fn exchange_auto<'resp, B, K, F>(
     backend: &'resp mut B,
     key_for: K,
     max_resp_frame: Option<usize>,
-    write_body: F,
+    write_body: &F,
 ) -> Result<RawResponse<'resp>, ClientIoError<<B::Io as Io>::Error>>
 where
     B: Backend + ?Sized,
@@ -310,67 +334,54 @@ where
 {
     let first = WireVersion::CURRENT;
     let key = key_for(first).ok_or(ClientError::NoKeyForVersion(first))?;
-    let resp_buf = {
-        let (storage, _) = backend.parts();
-        let buf = storage.buffers().resp_buf;
-        (buf.as_ptr() as usize, buf.len())
-    };
 
-    let first_try = match exchange_once(&mut *backend, first, key, max_resp_frame, &write_body) {
-        Ok(RawResponse { hedr, body }) => FirstTry::Found(hedr, subslice_range(resp_buf, body)),
-        Err(ClientIoError::Client(ClientError::ServerVersionMismatch(v))) => FirstTry::Retry(v),
-        // The server replied in our version, so we know it speaks it.
-        Err(ClientIoError::Client(e @ ClientError::Server(_))) => {
-            set_version(backend, first);
-            return Err(e.into());
-        }
-        // Nothing was learned about the server, stay in `Auto`.
-        Err(e) => return Err(e),
-    };
-
+    // The first response is found again after `set_version`, from its body's
+    // length: frames are always at the start of the response buffer.
+    let first_try = exchange_once(&mut *backend, first, key, max_resp_frame, write_body)
+        .map(|resp| -> Found { (resp.hedr, HEADER_LEN..HEADER_LEN + resp.body.len()) });
     match first_try {
-        FirstTry::Found(hedr, range) => {
+        Ok(found) => {
             set_version(backend, first);
-            let range = range.ok_or(ClientError::ResponseOutsideBuffer)?;
-            let (storage, _) = backend.parts();
-            let resp_buf: &'resp [u8] = storage.buffers().resp_buf;
-            let body = resp_buf
-                .get(range)
-                .ok_or(ClientError::ResponseOutsideBuffer)?;
-            Ok(RawResponse { hedr, body })
+            response_in(backend, found)
         }
-        FirstTry::Retry(server) => {
+        Err(ClientIoError::Client(ClientError::ServerVersionMismatch(server))) => {
             let Some(key) = key_for(server) else {
                 return Err(ClientError::ServerVersionMismatch(server).into());
             };
             set_version(backend, server);
-            exchange_once(backend, server, key, max_resp_frame, &write_body)
+            exchange_once(backend, server, key, max_resp_frame, write_body)
         }
+        // The server replied in our version, so we know it speaks it.
+        Err(ClientIoError::Client(e @ ClientError::Server(_))) => {
+            set_version(backend, first);
+            Err(e.into())
+        }
+        // Nothing was learned about the server, stay in `Auto`.
+        Err(e) => Err(e),
     }
 }
 
-/// The outcome of [`exchange_auto`]'s first attempt
-enum FirstTry {
-    /// A response, and the range of the response buffer holding its body
-    Found(Header, Option<core::ops::Range<usize>>),
-    /// The server speaks this version instead
-    Retry(WireVersion),
+/// The response with header `hedr`, and its body at `body` in the response
+/// buffer
+#[cfg(feature = "legacy-keys")]
+fn response_in<'resp, B: Backend + ?Sized>(
+    backend: &'resp mut B,
+    (hedr, body): Found,
+) -> Result<RawResponse<'resp>, ClientIoError<<B::Io as Io>::Error>> {
+    let (storage, _) = backend.parts();
+    let resp_buf: &'resp [u8] = storage.buffers().resp_buf;
+    let body = resp_buf
+        .get(body)
+        .ok_or(ClientError::ResponseOutsideBuffer)?;
+    Ok(RawResponse { hedr, body })
 }
 
 /// Resolves a [`VersionSelect::Auto`]
+#[cfg(feature = "legacy-keys")]
 fn set_version<B: Backend + ?Sized>(backend: &mut B, version: WireVersion) {
     if let Some(select) = backend.version_select() {
         *select = VersionSelect::Fixed(version);
     }
-}
-
-/// The range of `outer` (as its address and length) that `inner` occupies, or
-/// `None` if `inner` is not within `outer`.
-fn subslice_range(outer: (usize, usize), inner: &[u8]) -> Option<core::ops::Range<usize>> {
-    let (outer_addr, outer_len) = outer;
-    let start = (inner.as_ptr() as usize).checked_sub(outer_addr)?;
-    let end = start.checked_add(inner.len())?;
-    (end <= outer_len).then_some(start..end)
 }
 
 /// Sends a request, and receives and checks the response header.
@@ -391,54 +402,145 @@ where
     F: Fn(&mut [u8]) -> Result<usize, ClientError> + ?Sized,
 {
     let seqno = backend.next_sequence_number();
-    let (storage, interface) = backend.parts();
+    let (storage, io) = backend.parts();
     let StorageView { rqst_buf, resp_buf } = storage.buffers();
 
-    // SERIALIZE OUTGOING...
+    // Only the body is written here, so that this is the only part that's
+    // monomorphized for each method.
+    let Some(body_buf) = rqst_buf.get_mut(HEADER_LEN..) else {
+        return Err(ClientError::RequestHeaderSerialize(HeaderError::BufferTooShort).into());
+    };
+    let body_len = write_body(body_buf)?;
     let hedr_rqst = Header {
         op: Operation::Request,
-        version: version.to_u8(),
+        version,
         seqno,
         key,
     };
-    let remain = hedr_rqst
+    exchange_frame(io, &hedr_rqst, rqst_buf, body_len, resp_buf, max_resp_frame)
+}
+
+/// Writes the request header in front of a body of `body_len` bytes, sends the
+/// frame, and checks the response header.
+///
+/// This is generic only over the [`Io`], not the [`Backend`], method, or
+/// [`Storage`], so one copy is shared by every method (and interface) of a
+/// client using the same `Io` type.
+fn exchange_frame<'resp, I>(
+    io: &mut I,
+    hedr_rqst: &Header,
+    rqst_buf: &mut [u8],
+    body_len: usize,
+    resp_buf: &'resp mut [u8],
+    max_resp_frame: Option<usize>,
+) -> Result<RawResponse<'resp>, ClientIoError<I::Error>>
+where
+    I: Io + ?Sized,
+{
+    hedr_rqst
         .write_to(rqst_buf)
         .map_err(ClientError::RequestHeaderSerialize)?;
-    let body_len = write_body(remain)?;
     let used = &rqst_buf[..HEADER_LEN + body_len];
 
     // Exchange...
-    let recvd = interface
-        .send_then_receive_raw_frames_hinted(used, resp_buf, max_resp_frame)
-        .map_err(ClientIoError::Io)?;
+    let (hedr_resp, len) =
+        send_then_receive_reply(io, hedr_rqst, used, &mut *resp_buf, max_resp_frame)?;
 
     // DESERIALIZE INCOMING
+    let resp_buf: &'resp [u8] = resp_buf;
+    let body = resp_buf
+        .get(HEADER_LEN..len)
+        .ok_or(ClientError::ResponseOutsideBuffer)?;
+    if hedr_resp.op == Operation::ErrorResponse {
+        let err = take_body::<WireError>(body)?;
+        return Err(ClientError::Server(err).into());
+    }
+
+    Ok(RawResponse {
+        hedr: hedr_resp,
+        body,
+    })
+}
+
+/// How many replies to earlier requests are skipped while waiting for the
+/// reply to a request
+// TODO: 8 is a guess
+const MAX_STALE_REPLIES: usize = 8;
+
+/// Sends `outgoing`, then receives frames until one is the reply to
+/// `hedr_rqst`, giving back its header and length. The reply is at the start
+/// of `incoming`.
+///
+/// Replies to earlier requests (with another sequence number) are
+/// skipped, up to [`MAX_STALE_REPLIES`] of them, if the `Io` can receive
+/// another frame. Each frame is checked with [`read_response_header`].
+pub(crate) fn send_then_receive_reply<I: Io + ?Sized>(
+    io: &mut I,
+    hedr_rqst: &Header,
+    outgoing: &[u8],
+    incoming: &mut [u8],
+    max_resp_frame: Option<usize>,
+) -> Result<(Header, usize), ClientIoError<I::Error>> {
+    let mut len = io
+        .send_then_receive_raw_frames(outgoing, incoming, max_resp_frame)
+        .map_err(ClientIoError::Io)?;
+    let mut skipped = 0;
+    loop {
+        let frame = incoming
+            .get(..len)
+            .ok_or(ClientError::ResponseOutsideBuffer)?;
+        match read_response_header(hedr_rqst, frame) {
+            Ok((hedr, _body)) => return Ok((hedr, len)),
+            Err(ClientError::ResponseBadSeqno) if skipped < MAX_STALE_REPLIES => {}
+            Err(e) => return Err(e.into()),
+        }
+        len = io
+            .receive_raw_frame(incoming, max_resp_frame)
+            .map_err(ClientIoError::Io)?
+            .ok_or(ClientError::ResponseBadSeqno)?;
+        skipped += 1;
+    }
+}
+
+/// Checks a response frame's header against the request's header, including its
+/// version, giving back the header and body. An error response with the right
+/// key for the request's version is returned as `Ok`, for the caller to decode.
+pub(crate) fn read_response_header<'a>(
+    hedr_rqst: &Header,
+    frame: &'a [u8],
+) -> Result<(Header, &'a [u8]), ClientError> {
     let (hedr_resp, body) =
-        Header::read_from_any(recvd).map_err(ClientError::ResponseHeaderDeserialize)?;
+        Header::read_from_any(frame).map_err(ClientError::ResponseHeaderDeserialize)?;
 
     // Check that response header matches all the qualities that we
     // expect...
+
+    // Without `legacy-keys`, a client only speaks `WireVersion::CURRENT`,
+    // so a reply in any other version is unexpected.
+    #[cfg(not(feature = "legacy-keys"))]
+    let version = WireVersion::CURRENT;
+    #[cfg(not(feature = "legacy-keys"))]
+    if hedr_resp.version != version {
+        return Err(ClientError::ResponseUnexpectedVersion(hedr_resp.version));
+    }
 
     // A server that doesn't speak our version replies with a
     // `SERVER_VERSION_MISMATCH` error in its own version. `read_from_any`
     // only returns known versions, and only a confirmed mismatch reply is
     // reported as such.
-    if hedr_resp.version != hedr_rqst.version {
-        let server = WireVersion::from_u8(hedr_resp.version).ok_or(
-            ClientError::ResponseHeaderDeserialize(HeaderError::UnsupportedVersion(
-                hedr_resp.version,
-            )),
-        )?;
+    #[cfg(feature = "legacy-keys")]
+    let version = hedr_resp.version;
+    #[cfg(feature = "legacy-keys")]
+    if version != hedr_rqst.version {
         let is_mismatch = hedr_resp.op == Operation::ErrorResponse
             && (hedr_resp.seqno == hedr_rqst.seqno || hedr_resp.seqno == 0)
-            && WireError::key_for(server) == hedr_resp.key
+            && WireError::key_for(version) == hedr_resp.key
             && take_body::<WireError>(body).ok() == Some(WireError::SERVER_VERSION_MISMATCH);
         return Err(if is_mismatch {
-            ClientError::ServerVersionMismatch(server)
+            ClientError::ServerVersionMismatch(version)
         } else {
-            ClientError::ResponseUnexpectedVersion(server)
-        }
-        .into());
+            ClientError::ResponseUnexpectedVersion(version)
+        });
     }
 
     // The server replies with an error if it couldn't serve our request.
@@ -446,28 +548,24 @@ where
     // sequence number, and uses `0` instead.
     if hedr_resp.op == Operation::ErrorResponse {
         if hedr_resp.seqno != hedr_rqst.seqno && hedr_resp.seqno != 0 {
-            return Err(ClientError::ResponseBadSeqno.into());
+            return Err(ClientError::ResponseBadSeqno);
         }
         if WireError::key_for(version) != hedr_resp.key {
-            return Err(ClientError::ResponseKeyMismatch.into());
+            return Err(ClientError::ResponseKeyMismatch);
         }
-        let err = take_body::<WireError>(body)?;
-        return Err(ClientError::Server(err).into());
+        return Ok((hedr_resp, body));
     }
     if hedr_resp.op != Operation::Response {
-        return Err(ClientError::ResponseBadOperation.into());
+        return Err(ClientError::ResponseBadOperation);
     }
     if hedr_resp.seqno != hedr_rqst.seqno {
-        return Err(ClientError::ResponseBadSeqno.into());
+        return Err(ClientError::ResponseBadSeqno);
     }
     if hedr_resp.key != hedr_rqst.key {
-        return Err(ClientError::ResponseKeyMismatch.into());
+        return Err(ClientError::ResponseKeyMismatch);
     }
 
-    Ok(RawResponse {
-        hedr: hedr_resp,
-        body,
-    })
+    Ok((hedr_resp, body))
 }
 
 /// Calculates the largest possible response buffer size

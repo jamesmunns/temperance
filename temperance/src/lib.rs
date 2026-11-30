@@ -106,16 +106,16 @@
 //!
 //! # struct WireIo;
 //! # struct WireStorage;
-//! # use temperance::io::server::{ServerIoError, RawIoFrame};
+//! # use temperance::io::server::{ServerIoError, ReceivedFrame};
 //! # impl temperance::io::server::Io for WireIo {
 //! #     type Error = ();
 //! #     type Meta = ();
-//! #     fn recv_one_frame_raw<'data>(&mut self, _: &'data mut [u8])
-//! #         -> Result<Option<RawIoFrame<'data, ()>>, ServerIoError<()>>
+//! #     fn recv_one_frame_raw(&mut self, _: &mut [u8])
+//! #         -> Result<Option<ReceivedFrame<()>>, ServerIoError<()>>
 //! #     {
 //! #         Err(temperance::io::server::ServerIoError::Io(()))
 //! #     }
-//! #     fn send_one_frame_raw(&mut self, _: RawIoFrame<'_, ()>)
+//! #     fn send_one_frame_raw(&mut self, _: (), _: &[u8])
 //! #         -> Result<(), ServerIoError<()>> { todo!() }
 //! # }
 //! # impl temperance::io::Storage for WireStorage {
@@ -178,8 +178,10 @@
 //! # struct WireStorage;
 //! # impl temperance::io::client::Io for WireIo {
 //! #     type Error = ();
-//! #     fn send_then_receive_raw_frames<'a>(&mut self, _: &[u8], _: &'a mut [u8])
-//! #         -> Result<&'a [u8], ()> { todo!() }
+//! #     fn send_then_receive_raw_frames(&mut self, _: &[u8], _: &mut [u8], _: Option<usize>)
+//! #         -> Result<usize, ()> { todo!() }
+//! #     fn receive_raw_frame(&mut self, _: &mut [u8], _: Option<usize>)
+//! #         -> Result<Option<usize>, ()> { todo!() }
 //! # }
 //! # impl temperance::io::Storage for WireStorage {
 //! #     fn buffers(&mut self) -> temperance::io::StorageView<'_> { todo!() }
@@ -270,10 +272,35 @@ pub struct Request<'rqst, T> {
 /// Borrowed view of a request
 ///
 /// Like `Request`, but the body has not been deserialized.
-#[derive(Debug, Clone, Copy)]
+///
+/// It is always made from a whole frame, so its header is the one at the start
+/// of the frame's bytes. The frame is borrowed mutably, so that a server can
+/// rewrite it in place, e.g. to forward it to another server.
+#[derive(Debug)]
 pub struct RequestRaw<'rqst> {
-    pub hedr: &'rqst wire::Header,
-    pub body: &'rqst [u8],
+    hedr: wire::Header,
+    frame: &'rqst mut [u8],
+}
+
+impl<'rqst> RequestRaw<'rqst> {
+    /// Reads the header at the start of `frame`, as
+    /// [`Header::read_from`](wire::Header::read_from) does
+    pub fn from_frame(frame: &'rqst mut [u8]) -> Result<Self, wire::HeaderError> {
+        let (hedr, _body) = wire::Header::read_from(frame)?;
+        Ok(Self { hedr, frame })
+    }
+
+    /// The request's header
+    pub fn hedr(&self) -> &wire::Header {
+        &self.hedr
+    }
+
+    /// The request's body, after the header
+    pub fn body(&self) -> &[u8] {
+        // `from_frame` checked the length, but the optimizer can't see that,
+        // so this avoids a panic path where it's inlined.
+        self.frame.get(wire::HEADER_LEN..).unwrap_or_default()
+    }
 }
 
 /// Owned view of a response

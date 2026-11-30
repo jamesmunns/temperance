@@ -140,22 +140,25 @@ fn serve(server: Server, rqst: &[u8]) -> Vec<u8> {
             impl s::Io for Io2 {
                 type Meta = ();
                 type Error = ();
-                fn recv_one_frame_raw<'d>(
+                fn recv_one_frame_raw(
                     &mut self,
-                    buf: &'d mut [u8],
-                ) -> Result<Option<s::RawIoFrame<'d, ()>>, s::ServerIoError<()>> {
+                    buf: &mut [u8],
+                ) -> Result<Option<s::ReceivedFrame<()>>, s::ServerIoError<()>> {
                     let Some(f) = self.0.take() else {
                         return Ok(None);
                     };
-                    let raw = &mut buf[..f.len()];
-                    raw.copy_from_slice(&f);
-                    Ok(Some(s::RawIoFrame { meta: (), raw }))
+                    buf[..f.len()].copy_from_slice(&f);
+                    Ok(Some(s::ReceivedFrame {
+                        meta: (),
+                        len: f.len(),
+                    }))
                 }
                 fn send_one_frame_raw(
                     &mut self,
-                    out: s::RawIoFrame<'_, ()>,
+                    _meta: (),
+                    frame: &[u8],
                 ) -> Result<(), s::ServerIoError<()>> {
-                    self.1 = out.raw.to_vec();
+                    self.1 = frame.to_vec();
                     Ok(())
                 }
             }
@@ -234,26 +237,34 @@ fn serve(server: Server, rqst: &[u8]) -> Vec<u8> {
 struct LoopIo {
     server: Server,
     sent: Rc<RefCell<Vec<u8>>>,
-    /// Reply from outside of the response buffer
-    leak: bool,
+    /// Report a reply longer than the response buffer
+    too_long: bool,
 }
 
 impl Io for LoopIo {
     type Error = ();
 
-    fn send_then_receive_raw_frames<'a>(
+    fn send_then_receive_raw_frames(
         &mut self,
         outgoing: &[u8],
-        incoming: &'a mut [u8],
-    ) -> Result<&'a [u8], ()> {
+        incoming: &mut [u8],
+        _max_resp_frame: Option<usize>,
+    ) -> Result<usize, ()> {
         self.sent.borrow_mut().push(outgoing[0]);
         let reply = serve(self.server, outgoing);
-        if self.leak {
-            return Ok(Vec::leak(reply));
+        if self.too_long {
+            return Ok(incoming.len() + 1);
         }
-        let raw = &mut incoming[..reply.len()];
-        raw.copy_from_slice(&reply);
-        Ok(raw)
+        incoming[..reply.len()].copy_from_slice(&reply);
+        Ok(reply.len())
+    }
+
+    fn receive_raw_frame(
+        &mut self,
+        _incoming: &mut [u8],
+        _max_resp_frame: Option<usize>,
+    ) -> Result<Option<usize>, Self::Error> {
+        Ok(None)
     }
 }
 
@@ -288,7 +299,7 @@ fn client(server: Server, select: Option<VersionSelect>) -> (Client, Rc<RefCell<
         io: LoopIo {
             server,
             sent: sent.clone(),
-            leak: false,
+            too_long: false,
         },
         select,
     };
@@ -349,22 +360,30 @@ fn default_new_server() {
 #[test]
 fn default_old_server() {
     let (mut c, sent) = client(Server::Old, None);
-    // The V1 error key is always known, so this is confirmed even
-    // without `legacy-keys`
-    assert_eq!(
-        double(&mut c, 21),
-        Err(ClientIoError::Client(ClientError::ServerVersionMismatch(
-            WireVersion::V1
-        )))
-    );
+    // Only a `legacy-keys` client confirms the mismatch reply. Without it, any
+    // reply in another version is unexpected.
+    let expected = if cfg!(feature = "legacy-keys") {
+        ClientError::ServerVersionMismatch(WireVersion::V1)
+    } else {
+        ClientError::ResponseUnexpectedVersion(WireVersion::V1)
+    };
+    assert_eq!(double(&mut c, 21), Err(ClientIoError::Client(expected)));
     assert_eq!(*sent.borrow(), [2]);
 }
+
+/// What `Auto` becomes once a `V2` server has replied: resolved with
+/// `legacy-keys`, and left as is without it, where it means `CURRENT`
+const AUTO_AFTER_V2: VersionSelect = if cfg!(feature = "legacy-keys") {
+    VersionSelect::Fixed(WireVersion::V2)
+} else {
+    VersionSelect::Auto
+};
 
 #[test]
 fn auto_new_server() {
     let (mut c, sent) = client(Server::New, Some(VersionSelect::Auto));
     assert_eq!(double(&mut c, 21), Ok(42));
-    assert_eq!(c.select, Some(VersionSelect::Fixed(WireVersion::V2)));
+    assert_eq!(c.select, Some(AUTO_AFTER_V2));
     assert_eq!(double(&mut c, 2), Ok(4));
     assert_eq!(*sent.borrow(), [2, 2]);
 }
@@ -379,18 +398,20 @@ fn auto_new_server_error() {
             WireError::SERVER_UNKNOWN_METHOD
         )))
     );
-    assert_eq!(c.select, Some(VersionSelect::Fixed(WireVersion::V2)));
+    assert_eq!(c.select, Some(AUTO_AFTER_V2));
     assert_eq!(*sent.borrow(), [2]);
 }
 
 #[test]
-fn auto_outside_buffer() {
-    let (mut c, _sent) = client(Server::New, Some(VersionSelect::Auto));
-    c.io.leak = true;
-    assert_eq!(
-        double(&mut c, 21),
-        Err(ClientIoError::Client(ClientError::ResponseOutsideBuffer))
-    );
+fn reply_longer_than_buffer() {
+    for select in [None, Some(VersionSelect::Auto)] {
+        let (mut c, _sent) = client(Server::New, select);
+        c.io.too_long = true;
+        assert_eq!(
+            double(&mut c, 21),
+            Err(ClientIoError::Client(ClientError::ResponseOutsideBuffer))
+        );
+    }
 }
 
 #[cfg(feature = "legacy-keys")]
@@ -401,7 +422,7 @@ fn raw_versioned_old_server() {
     let resp = c
         .send_then_receive_raw_versioned(WireVersion::V1, key, &[21])
         .unwrap();
-    assert_eq!(resp.hedr.version, 1);
+    assert_eq!(resp.hedr.version, WireVersion::V1);
     assert_eq!(resp.body, [42]);
     assert_eq!(*sent.borrow(), [1]);
 }
@@ -425,14 +446,22 @@ fn other_version_response() {
     struct Canned(Vec<u8>);
     impl Io for Canned {
         type Error = ();
-        fn send_then_receive_raw_frames<'a>(
+        fn send_then_receive_raw_frames(
             &mut self,
             _: &[u8],
-            incoming: &'a mut [u8],
-        ) -> Result<&'a [u8], ()> {
-            let raw = &mut incoming[..self.0.len()];
-            raw.copy_from_slice(&self.0);
-            Ok(raw)
+            incoming: &mut [u8],
+            _max_resp_frame: Option<usize>,
+        ) -> Result<usize, ()> {
+            incoming[..self.0.len()].copy_from_slice(&self.0);
+            Ok(self.0.len())
+        }
+
+        fn receive_raw_frame(
+            &mut self,
+            _incoming: &mut [u8],
+            _max_resp_frame: Option<usize>,
+        ) -> Result<Option<usize>, Self::Error> {
+            Ok(None)
         }
     }
     struct CannedClient(Bufs, Canned);
@@ -450,7 +479,7 @@ fn other_version_response() {
     // A v1 response to `double`, as if the client had sent a v1 request
     let mut frame = [0u8; 13];
     Header {
-        version: 1,
+        version: WireVersion::V1,
         op: Operation::Response,
         seqno: 42,
         key: postcard_schema::Key::from_bytes([1, 2, 3, 4, 5, 6, 7, 8]),
@@ -507,12 +536,12 @@ mod no_legacy {
     #[test]
     fn auto_old_server() {
         let (mut c, sent) = client(Server::Old, Some(VersionSelect::Auto));
-        // Confirmed, but there is no V1 method key to retry with
+        // Without V1 keys, the old server's reply is just unexpected.
         assert_eq!(
             double(&mut c, 21),
-            Err(ClientIoError::Client(ClientError::ServerVersionMismatch(
-                WireVersion::V1
-            )))
+            Err(ClientIoError::Client(
+                ClientError::ResponseUnexpectedVersion(WireVersion::V1)
+            ))
         );
         assert_eq!(c.select, Some(VersionSelect::Auto));
         assert_eq!(*sent.borrow(), [2]);

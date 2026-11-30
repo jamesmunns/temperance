@@ -58,43 +58,23 @@ struct HintIo {
 impl Io for HintIo {
     type Error = ();
 
-    fn send_then_receive_raw_frames<'a>(
+    fn send_then_receive_raw_frames(
         &mut self,
         _outgoing: &[u8],
-        incoming: &'a mut [u8],
-    ) -> Result<&'a [u8], ()> {
-        self.incoming_len = Some(incoming.len());
-        Err(())
-    }
-
-    fn send_then_receive_raw_frames_hinted<'a>(
-        &mut self,
-        _outgoing: &[u8],
-        incoming: &'a mut [u8],
+        incoming: &mut [u8],
         max_resp_frame: Option<usize>,
-    ) -> Result<&'a [u8], ()> {
+    ) -> Result<usize, ()> {
         self.hint = Some(max_resp_frame);
         self.incoming_len = Some(incoming.len());
         Err(())
     }
-}
 
-/// Doesn't override the hinted method
-#[derive(Default)]
-struct PlainIo {
-    incoming_len: Option<usize>,
-}
-
-impl Io for PlainIo {
-    type Error = ();
-
-    fn send_then_receive_raw_frames<'a>(
+    fn receive_raw_frame(
         &mut self,
-        _outgoing: &[u8],
-        incoming: &'a mut [u8],
-    ) -> Result<&'a [u8], ()> {
-        self.incoming_len = Some(incoming.len());
-        Err(())
+        _incoming: &mut [u8],
+        _max_resp_frame: Option<usize>,
+    ) -> Result<Option<usize>, Self::Error> {
+        Ok(None)
     }
 }
 
@@ -158,11 +138,4 @@ fn raw_calls_have_no_hint() {
     let res = b.send_then_receive_raw(Key::from_bytes([1; 8]), &[]);
     assert!(matches!(res, Err(ClientIoError::Io(()))));
     assert_eq!(b.io.hint, Some(None));
-}
-
-#[test]
-fn default_ignores_the_hint() {
-    let mut b = TestBackend::new(PlainIo::default());
-    assert!(matches!(b.small(&0), Err(ClientIoError::Io(()))));
-    assert_eq!(b.io.incoming_len, Some(BUF_LEN));
 }

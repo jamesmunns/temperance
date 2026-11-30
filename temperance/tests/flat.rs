@@ -14,7 +14,7 @@ use temperance::{
     flat::{DecodeError, FLAT_VERSION, OwnedFlatInterface, OwnedInterfaceInfo, OwnedMethodInfo},
     flat_interface, interface,
     interface::InterfaceInfo,
-    wire::WIRE_VERSION,
+    wire::WireVersion,
 };
 
 #[derive(Serialize, Deserialize, Schema)]
@@ -83,7 +83,7 @@ flat_interface! {
 fn expected(name: &str, info: &InterfaceInfo) -> OwnedInterfaceInfo {
     OwnedInterfaceInfo {
         name: name.to_string(),
-        wire_version: WIRE_VERSION,
+        wire_version: WireVersion::CURRENT,
         max_request_size: info.max_request_size,
         max_response_size: info.max_response_size,
         methods: info
@@ -135,7 +135,7 @@ fn keys_match() {
 #[test]
 fn layout() {
     assert_eq!(ONE.version, FLAT_VERSION);
-    assert_eq!(ONE.wire_version, WIRE_VERSION);
+    assert_eq!(ONE.wire_version, WireVersion::CURRENT);
     assert_eq!(ONE.methods.len(), 5);
     assert_eq!(COMPOSITE.methods.len(), 6);
 

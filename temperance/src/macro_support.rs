@@ -7,7 +7,7 @@ use postcard_schema::{Schema, key::Key, schema::DataModelType};
 pub use postcard_schema::{impl_schema_table, schema_table_type};
 
 use crate::{
-    Request, RequestRaw,
+    Request,
     interface::{InterfaceInfo, Method, MethodInfo},
     io::server::ServerError,
     wire::{HEADER_LEN, Header, Operation},
@@ -34,15 +34,34 @@ pub const fn assert_unique(keys: &[Key]) -> bool {
     true
 }
 
-/// Calculated the largest request body payload in bytes.
+/// Whether `key` is one of `keys`
 ///
-/// Returns `None` if one or more request type is unbounded.
-pub const fn rqst_body_max_buf_required(infos: &[MethodInfo]) -> Option<usize> {
-    // Ensure that buffers have AT LEAST enough for the WireError type
-    let mut max = crate::wire::WireError::SCHEMA.max_size().unwrap();
+/// Used to check that no method has the key of error responses
+/// ([`WireError::KEY`](crate::wire::WireError::KEY)).
+pub const fn contains_key(keys: &[Key], key: Key) -> bool {
+    let key = u64::from_le_bytes(key.to_bytes());
+    let mut i = 0;
+    while i < keys.len() {
+        if u64::from_le_bytes(keys[i].to_bytes()) == key {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The largest request body of `infos`, or the largest response body if
+/// `response`, or `None` if one of them is unbounded
+const fn max_body(infos: &[MethodInfo], response: bool) -> Option<usize> {
+    let mut max = 0;
     let mut idx = 0;
     while idx < infos.len() {
-        let Some(m) = infos[idx].req_schema.max_size() else {
+        let schema = if response {
+            infos[idx].resp_schema
+        } else {
+            infos[idx].req_schema
+        };
+        let Some(m) = schema.max_size() else {
             return None;
         };
         if m > max {
@@ -53,23 +72,24 @@ pub const fn rqst_body_max_buf_required(infos: &[MethodInfo]) -> Option<usize> {
     Some(max)
 }
 
+/// Calculated the largest request body payload in bytes.
+///
+/// Returns `None` if one or more request type is unbounded.
+pub const fn rqst_body_max_buf_required(infos: &[MethodInfo]) -> Option<usize> {
+    max_body(infos, false)
+}
+
 /// Calculated the largest response body payload in bytes.
 ///
 /// Returns `None` if one or more response type is unbounded.
 pub const fn resp_body_max_buf_required(infos: &[MethodInfo]) -> Option<usize> {
     // Ensure that buffers have AT LEAST enough for the WireError type
-    let mut max = crate::wire::WireError::SCHEMA.max_size().unwrap();
-    let mut idx = 0;
-    while idx < infos.len() {
-        let Some(m) = infos[idx].resp_schema.max_size() else {
-            return None;
-        };
-        if m > max {
-            max = m;
-        }
-        idx += 1;
+    let err = crate::wire::WireError::SCHEMA.max_size().unwrap();
+    match max_body(infos, true) {
+        Some(m) if m > err => Some(m),
+        Some(_) => Some(err),
+        None => None,
     }
-    Some(max)
 }
 
 /// Calculates the total number of `MethodInfo`s in an array of array of
@@ -129,7 +149,8 @@ pub const fn extract_keys<const N: usize>(infos: &[MethodInfo]) -> [Key; N] {
 /// has been selected to be dispatched to.
 #[inline]
 pub fn process_method_request<'rqst, 'resp, 'out, M: Method, F>(
-    rqst_raw: RequestRaw<'rqst>,
+    hedr: &Header,
+    body: &'rqst [u8],
     out: &'out mut [u8],
     func: F,
 ) -> Result<&'out [u8], ServerError>
@@ -142,8 +163,6 @@ where
     // function, rather than based on something passed in like 'rqst or 'resp.
     F: for<'here> FnOnce(Request<'here, M::Request<'rqst>>) -> M::Response<'resp>,
 {
-    let RequestRaw { hedr, body } = rqst_raw;
-
     // Deserialize
     let (body, rest): (M::Request<'_>, _) =
         postcard::take_from_bytes(body).map_err(ServerError::RequestBodyDeserialize)?;
@@ -205,4 +224,17 @@ pub const fn flat_names_len(name: &str, info: &InterfaceInfo) -> usize {
         i += 1;
     }
     n
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn contains_key_finds_keys() {
+        let keys = [Key::from_bytes([1; 8]), Key::from_bytes([2; 8])];
+        assert!(contains_key(&keys, Key::from_bytes([2; 8])));
+        assert!(!contains_key(&keys, Key::from_bytes([3; 8])));
+        assert!(!contains_key(&[], Key::from_bytes([1; 8])));
+    }
 }

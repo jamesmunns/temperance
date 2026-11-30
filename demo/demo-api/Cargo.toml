@@ -7,7 +7,6 @@ edition = "2024"
 temperance = { path = "../../temperance", default-features = false }
 serde = { version = "1.0.229", default-features = false, features = ["derive"] }
 postcard-schema.workspace = true
-postcard.workspace = true
 
 [features]
 default = ["std"]

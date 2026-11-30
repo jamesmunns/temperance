@@ -28,7 +28,7 @@ use postcard_schema::table::{SchemaTable, node::NameRef};
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 
 use crate::interface::InterfaceInfo;
-use crate::wire::WIRE_VERSION;
+use crate::wire::WireVersion;
 
 #[cfg(feature = "std")]
 pub use decode::*;
@@ -63,8 +63,8 @@ pub struct FlatMethod {
 pub struct FlatInterface<const METHODS: usize, const NAMES: usize, T> {
     /// Always [`FLAT_VERSION`]
     pub version: u32,
-    /// The [`WIRE_VERSION`], which says how keys are computed
-    pub wire_version: u8,
+    /// The [`WireVersion`], which says how keys are computed
+    pub wire_version: WireVersion,
     /// The interface's name, in `names`
     pub name: NameRef,
     /// The methods, in interface order
@@ -142,7 +142,7 @@ impl<
         assert!(pos == NAMES, "wrong name byte count");
         Self {
             version: FLAT_VERSION,
-            wire_version: WIRE_VERSION,
+            wire_version: WireVersion::CURRENT,
             name: iface,
             methods,
             names,
@@ -191,7 +191,7 @@ impl<
     /// Writes everything but the table
     const fn write_head(&self, out: &mut Out<'_>) {
         out.varint(self.version as u64);
-        out.byte(self.wire_version);
+        out.byte(self.wire_version.to_u8());
         out.name(&self.names, self.name);
         out.varint(METHODS as u64);
         let mut i = 0;
@@ -260,7 +260,7 @@ impl<const METHODS: usize, const NAMES: usize, T: Serialize> Serialize
         let name = |n| name_str(&self.names, n).ok_or_else(|| S::Error::custom("bad name"));
         let mut s = serializer.serialize_struct("FlatInterface", 5)?;
         s.serialize_field("version", &self.version)?;
-        s.serialize_field("wire_version", &self.wire_version)?;
+        s.serialize_field("wire_version", &self.wire_version.to_u8())?;
         s.serialize_field("name", name(self.name)?)?;
         s.serialize_field(
             "methods",
@@ -359,7 +359,7 @@ mod decode {
     #[derive(Debug, Clone, PartialEq)]
     pub struct OwnedInterfaceInfo {
         pub name: String,
-        pub wire_version: u8,
+        pub wire_version: WireVersion,
         pub max_request_size: Option<usize>,
         pub max_response_size: Option<usize>,
         pub methods: Vec<OwnedMethodInfo>,
@@ -385,7 +385,7 @@ mod decode {
     pub struct OwnedFlatInterface {
         /// Should be [`FLAT_VERSION`]
         pub version: u32,
-        /// Should be a [`WIRE_VERSION`] we know how to compute keys for
+        /// Should be a [`WIRE_VERSION`](crate::wire::WIRE_VERSION) we know how to compute keys for
         pub wire_version: u8,
         /// The interface's name
         pub name: String,
@@ -440,7 +440,7 @@ mod decode {
                 .collect::<Result<_, DecodeError>>()?;
             Ok(Self {
                 version: f.version,
-                wire_version: f.wire_version,
+                wire_version: f.wire_version.to_u8(),
                 name: name(f.name)?,
                 methods,
                 table: RawOwnedSchemaTable::from(f.table.as_table_ref()).validate()?,
@@ -499,9 +499,9 @@ mod decode {
             if self.version != FLAT_VERSION {
                 return Err(DecodeError::UnsupportedVersion(self.version));
             }
-            if self.wire_version != WIRE_VERSION {
-                return Err(DecodeError::UnsupportedWireVersion(self.wire_version));
-            }
+            let wire_version = WireVersion::from_u8(self.wire_version)
+                .filter(|&v| v == WireVersion::CURRENT)
+                .ok_or(DecodeError::UnsupportedWireVersion(self.wire_version))?;
 
             let types = self.table.decode_with_limits(limits)?;
             // Each root's position, by node index
@@ -539,18 +539,25 @@ mod decode {
 
             Ok(OwnedInterfaceInfo {
                 name: self.name.clone(),
-                wire_version: self.wire_version,
-                max_request_size: max_body(methods.iter().map(|m| &m.req_schema)),
-                max_response_size: max_body(methods.iter().map(|m| &m.resp_schema)),
+                wire_version,
+                max_request_size: max_body(methods.iter().map(|m| &m.req_schema), 0),
+                // A response may be a `WireError` instead.
+                max_response_size: max_body(
+                    methods.iter().map(|m| &m.resp_schema),
+                    WireError::SCHEMA.max_size().unwrap_or(0),
+                ),
                 methods,
             })
         }
     }
 
-    /// The largest body, as `INTERFACE_INFO` calculates it: at least the size
-    /// of a `WireError`, and `None` if any type is unbounded
-    fn max_body<'a>(tys: impl Iterator<Item = &'a OwnedDataModelType>) -> Option<usize> {
-        let mut max = WireError::SCHEMA.max_size()?;
+    /// The largest body, as `INTERFACE_INFO` calculates it: at least
+    /// `at_least`, and `None` if any type is unbounded
+    fn max_body<'a>(
+        tys: impl Iterator<Item = &'a OwnedDataModelType>,
+        at_least: usize,
+    ) -> Option<usize> {
+        let mut max = at_least;
         for t in tys {
             max = max.max(t.max_size()?);
         }

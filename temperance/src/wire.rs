@@ -88,11 +88,11 @@ impl Operation {
 #[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum HeaderError {
-    #[error("The buffer is shorter than `HEADER_LEN`")]
+    #[error("the buffer is shorter than `HEADER_LEN`")]
     BufferTooShort,
-    #[error("The version byte is not `WIRE_VERSION`, got: {0}")]
+    #[error("the version byte {0} is not a supported wire version")]
     UnsupportedVersion(u8),
-    #[error("The operation byte is not a known `Operation`, got: {0}")]
+    #[error("the operation byte {0} is not a known `Operation`")]
     UnknownOperation(u8),
 }
 
@@ -113,7 +113,7 @@ pub enum HeaderError {
 /// else is decoded, as the rest of the layout may differ between versions.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Header {
-    pub version: u8,
+    pub version: WireVersion,
     pub op: Operation,
     pub seqno: u16,
     pub key: Key,
@@ -125,7 +125,7 @@ impl Header {
         let (out, rest) = buf
             .split_first_chunk_mut::<HEADER_LEN>()
             .ok_or(HeaderError::BufferTooShort)?;
-        out[0] = self.version;
+        out[0] = self.version.to_u8();
         out[1] = self.op.to_u8();
         out[2..4].copy_from_slice(&self.seqno.to_le_bytes());
         out[4..12].copy_from_slice(&self.key.to_bytes());
@@ -138,12 +138,7 @@ impl Header {
     /// Fails with [`HeaderError::UnsupportedVersion`] if the header is for a
     /// version other than [`WIRE_VERSION`], before checking anything else.
     pub fn read_from(buf: &[u8]) -> Result<(Self, &[u8]), HeaderError> {
-        match buf.first() {
-            None => return Err(HeaderError::BufferTooShort),
-            Some(&v) if v != WIRE_VERSION => return Err(HeaderError::UnsupportedVersion(v)),
-            Some(_) => {}
-        }
-        Self::read_fixed(buf)
+        Self::read_versioned(buf, |v| v == WireVersion::CURRENT)
     }
 
     /// Like [`Header::read_from`], but accepts any [`WireVersion`].
@@ -151,25 +146,26 @@ impl Header {
     /// Used by clients, which may speak an older version to an older server.
     /// Callers must check the returned `version` themselves.
     pub fn read_from_any(buf: &[u8]) -> Result<(Self, &[u8]), HeaderError> {
-        match buf.first() {
-            None => return Err(HeaderError::BufferTooShort),
-            Some(&v) if WireVersion::from_u8(v).is_none() => {
-                return Err(HeaderError::UnsupportedVersion(v));
-            }
-            Some(_) => {}
-        }
-        Self::read_fixed(buf)
+        Self::read_versioned(buf, |_| true)
     }
 
-    /// Decodes the [`HEADER_LEN`]-byte layout, after the version is checked.
-    fn read_fixed(buf: &[u8]) -> Result<(Self, &[u8]), HeaderError> {
+    /// Decodes the [`HEADER_LEN`]-byte layout, if the version byte is a
+    /// [`WireVersion`] that `accept`s. The version is checked first.
+    fn read_versioned(
+        buf: &[u8],
+        accept: fn(WireVersion) -> bool,
+    ) -> Result<(Self, &[u8]), HeaderError> {
+        let &v = buf.first().ok_or(HeaderError::BufferTooShort)?;
+        let version = WireVersion::from_u8(v)
+            .filter(|&version| accept(version))
+            .ok_or(HeaderError::UnsupportedVersion(v))?;
         let (h, rest) = buf
             .split_first_chunk::<HEADER_LEN>()
             .ok_or(HeaderError::BufferTooShort)?;
         let mut key = [0u8; 8];
         key.copy_from_slice(&h[4..12]);
         let hedr = Self {
-            version: h[0],
+            version,
             op: Operation::from_u8(h[1]).ok_or(HeaderError::UnknownOperation(h[1]))?,
             seqno: u16::from_le_bytes([h[2], h[3]]),
             key: Key::from_bytes(key),
@@ -184,7 +180,7 @@ pub struct WireError(pub u8);
 impl WireError {
     // Server errors
     pub const SERVER_BAD_HEADER: Self = Self(10u8);
-    pub const SERVER_UNEXPECTED_METHOD: Self = Self(11u8);
+    pub const SERVER_UNEXPECTED_OPERATION: Self = Self(11u8);
     pub const SERVER_VERSION_MISMATCH: Self = Self(12u8);
     pub const SERVER_UNKNOWN_METHOD: Self = Self(13u8);
     pub const SERVER_BAD_BODY: Self = Self(14u8);
@@ -201,9 +197,10 @@ impl WireError {
     /// The key of error responses for [`WireVersion::V1`]
     ///
     /// A fixed value: `Key::for_path::<WireError>("error")` of
-    /// postcard-schema-ng 0.4, which used the default options. It is always
-    /// available, so a client can confirm a `V1` server's version mismatch
-    /// reply without the `legacy-keys` feature.
+    /// postcard-schema-ng 0.4, which used the default options.
+    ///
+    /// It's a literal, so it doesn't need the `legacy-keys` feature to
+    /// compute, but only `legacy-keys` clients use it.
     pub const KEY_V1: Key = Key::from_bytes([155, 78, 97, 158, 158, 77, 205, 58]);
 
     /// The key of error responses for the given version
@@ -219,7 +216,7 @@ impl core::fmt::Display for WireError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let what = match *self {
             WireError::SERVER_BAD_HEADER => "bad header",
-            WireError::SERVER_UNEXPECTED_METHOD => "unexpected operation",
+            WireError::SERVER_UNEXPECTED_OPERATION => "unexpected operation",
             WireError::SERVER_VERSION_MISMATCH => "wire version mismatch",
             WireError::SERVER_UNKNOWN_METHOD => {
                 "unknown method; does the archive match the target?"
@@ -238,13 +235,14 @@ impl From<&ServerError> for WireError {
     fn from(value: &ServerError) -> Self {
         match value {
             ServerError::RequestHeaderDeserialize(_) => Self::SERVER_BAD_HEADER,
-            ServerError::RequestWrongOperation => Self::SERVER_UNEXPECTED_METHOD,
+            ServerError::RequestWrongOperation => Self::SERVER_UNEXPECTED_OPERATION,
             ServerError::RequestVersionMismatch => Self::SERVER_VERSION_MISMATCH,
             ServerError::UnknownMethod => Self::SERVER_UNKNOWN_METHOD,
             ServerError::RequestBodyDeserialize(_) => Self::SERVER_BAD_BODY,
             ServerError::RequestBodyTrailingBytes => Self::SERVER_BAD_BODY,
             ServerError::ResponseHeaderSerialize(_) => Self::SERVER_RESPOND_FAILED,
             ServerError::ResponseSerialize(_) => Self::SERVER_RESPOND_FAILED,
+            ServerError::RequestOutsideBuffer => Self::SERVER_RESPOND_FAILED,
         }
     }
 }
@@ -276,7 +274,7 @@ mod test {
     #[test]
     fn header_layout() {
         let hedr = Header {
-            version: WIRE_VERSION,
+            version: WireVersion::CURRENT,
             op: Operation::Response,
             seqno: 0x1234,
             key: Key::from_bytes([1, 2, 3, 4, 5, 6, 7, 8]),
@@ -297,7 +295,7 @@ mod test {
     #[test]
     fn header_errors() {
         let hedr = Header {
-            version: WIRE_VERSION,
+            version: WireVersion::CURRENT,
             op: Operation::Request,
             seqno: 0,
             key: WireError::KEY,

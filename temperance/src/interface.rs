@@ -63,7 +63,11 @@ pub struct MethodInfo {
 /// A struct containing metadata for a given interface
 #[derive(Debug, Clone, Copy)]
 pub struct InterfaceInfo {
+    /// The largest request body, or `None` if one is unbounded
     pub max_request_size: Option<usize>,
+    /// The largest response body, at least the size of a
+    /// [`WireError`](crate::wire::WireError) as the server may reply with one
+    /// instead, or `None` if one is unbounded
     pub max_response_size: Option<usize>,
     pub methods: &'static [MethodInfo],
 }

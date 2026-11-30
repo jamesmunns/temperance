@@ -44,6 +44,20 @@ impl example::Server for Doubler {
     }
 }
 
+/// Like [`Doubler`], but answers its first request after `delay`
+struct SlowFirst {
+    delay: Option<Duration>,
+}
+
+impl example::Server for SlowFirst {
+    fn double(&mut self, rqst: Request<u32>) -> u32 {
+        if let Some(delay) = self.delay.take() {
+            std::thread::sleep(delay);
+        }
+        *rqst.body * 2
+    }
+}
+
 /// Serves `example` on localhost until dropped.
 struct TestServer {
     addr: SocketAddr,
@@ -53,6 +67,11 @@ struct TestServer {
 
 impl TestServer {
     fn start() -> Self {
+        Self::start_with(Doubler)
+    }
+
+    /// Like [`TestServer::start`], with the given server
+    fn start_with<S: example::Server + Send + 'static>(mut server: S) -> Self {
         let mut udp = UdpServer::bind("127.0.0.1:0", Bufs::new()).unwrap();
         udp.set_timeout(Some(Duration::from_millis(10))).unwrap();
         let addr = udp.socket().local_addr().unwrap();
@@ -62,7 +81,7 @@ impl TestServer {
             move || {
                 let mut served = vec![];
                 while !stop.load(Ordering::Relaxed) {
-                    match <Doubler as example::Server>::serve_one(&mut Doubler, &mut udp).unwrap() {
+                    match <S as example::Server>::serve_one(&mut server, &mut udp).unwrap() {
                         Served::Idle => {}
                         s => served.push(s),
                     }
@@ -164,4 +183,20 @@ fn server_idle() {
         <Doubler as example::Server>::serve_one(&mut Doubler, &mut udp),
         Ok(Served::Idle)
     ));
+}
+
+#[test]
+fn late_reply_is_skipped() {
+    let server = TestServer::start_with(SlowFirst {
+        delay: Some(Duration::from_millis(250)),
+    });
+    let mut client = client(&server, Bufs::new());
+    client.set_timeout(Some(Duration::from_millis(50))).unwrap();
+
+    assert!(matches!(client.double(&1), Err(ClientIoError::Io(e)) if is_timeout(&e)));
+    // Let the late reply arrive, to be skipped by the next request.
+    std::thread::sleep(Duration::from_millis(400));
+    for n in [10, 11, 12] {
+        assert_eq!(client.double(&n).unwrap().body, n * 2);
+    }
 }

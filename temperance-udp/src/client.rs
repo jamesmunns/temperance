@@ -42,14 +42,22 @@ impl ConnectedUdpSocket {
 impl Io for ConnectedUdpSocket {
     type Error = io::Error;
 
-    fn send_then_receive_raw_frames<'a>(
+    fn send_then_receive_raw_frames(
         &mut self,
         outgoing: &[u8],
-        incoming: &'a mut [u8],
-    ) -> Result<&'a [u8], Self::Error> {
+        incoming: &mut [u8],
+        _max_resp_frame: Option<usize>,
+    ) -> Result<usize, Self::Error> {
         self.0.send(outgoing)?;
-        let used = self.0.recv(incoming)?;
-        Ok(&incoming[..used])
+        self.0.recv(incoming)
+    }
+
+    fn receive_raw_frame(
+        &mut self,
+        incoming: &mut [u8],
+        _max_resp_frame: Option<usize>,
+    ) -> Result<Option<usize>, Self::Error> {
+        self.0.recv(incoming).map(Some)
     }
 }
 
@@ -106,7 +114,10 @@ impl<S: Storage> UdpClient<S> {
     /// The current [`VersionSelect`]. After a response from the server,
     /// [`VersionSelect::Auto`] becomes [`VersionSelect::Fixed`] with the
     /// server's version.
-    pub fn version(&self) -> VersionSelect {
+    ///
+    /// Only with the `legacy-keys` feature. Without it, `Auto` always means
+    /// [`WireVersion::CURRENT`], and stays as it is.
+    pub fn version_select(&self) -> VersionSelect {
         self.version
     }
 
