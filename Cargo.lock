@@ -257,6 +257,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "proxy-api"
+version = "0.1.0"
+dependencies = [
+ "postcard-schema",
+ "temperance",
+]
+
+[[package]]
+name = "proxy-backend"
+version = "0.1.0"
+dependencies = [
+ "postcard-schema",
+ "proxy-api",
+ "temperance",
+ "temperance-udp",
+]
+
+[[package]]
+name = "proxy-client"
+version = "0.1.0"
+dependencies = [
+ "postcard-schema",
+ "proxy-api",
+ "temperance",
+ "temperance-udp",
+]
+
+[[package]]
+name = "proxy-gateway"
+version = "0.1.0"
+dependencies = [
+ "postcard-schema",
+ "proxy-api",
+ "temperance",
+ "temperance-udp",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"

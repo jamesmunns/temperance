@@ -4,7 +4,7 @@ use core::{fmt::Debug, ops::ControlFlow};
 
 use crate::{
     RequestRaw,
-    io::{Storage, StorageView},
+    io::{Storage, StorageView, proxy::ProxyError},
     wire::{HEADER_LEN, Header, HeaderError, Operation, WireError, WireVersion},
 };
 
@@ -44,6 +44,8 @@ pub enum ServerError {
     ResponseSerialize(#[source] crate::SerError),
     #[error("the `Io` reported a request frame longer than the request buffer")]
     RequestOutsideBuffer,
+    #[error("failed to forward a request to another server")]
+    Proxy(#[source] ProxyError),
 }
 
 /// Error with the server

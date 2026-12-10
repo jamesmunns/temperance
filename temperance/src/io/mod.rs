@@ -1,6 +1,7 @@
 //! Client and Server I/O items
 
 pub mod client;
+pub mod proxy;
 pub mod server;
 
 /// A view of a pair of buffers

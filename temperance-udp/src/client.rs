@@ -116,7 +116,7 @@ impl<S: Storage> UdpClient<S> {
     /// server's version.
     ///
     /// Only with the `legacy-keys` feature. Without it, `Auto` always means
-    /// [`WireVersion::CURRENT`], and stays as it is.
+    /// [`WireVersion::CURRENT`], and stays as-is.
     pub fn version_select(&self) -> VersionSelect {
         self.version
     }

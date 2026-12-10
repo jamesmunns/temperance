@@ -3,7 +3,7 @@
 use postcard_schema::{Item, Key, Schema};
 use serde::{Deserialize, Serialize};
 
-use crate::io::server::ServerError;
+use crate::io::{proxy::ProxyError, server::ServerError};
 
 /// Current header (wire format) version
 ///
@@ -149,6 +149,15 @@ impl Header {
         Self::read_versioned(buf, |_| true)
     }
 
+    /// Writes `seqno` over the sequence number of the header at the start
+    /// of `frame`, which should be at least [`HEADER_LEN`] bytes long. A
+    /// shorter `frame` is left as-is.
+    pub(crate) fn write_seqno(frame: &mut [u8], seqno: u16) {
+        if let Some(bytes) = frame.get_mut(2..4) {
+            bytes.copy_from_slice(&seqno.to_le_bytes());
+        }
+    }
+
     /// Decodes the [`HEADER_LEN`]-byte layout, if the version byte is a
     /// [`WireVersion`] that `accept`s. The version is checked first.
     fn read_versioned(
@@ -185,6 +194,8 @@ impl WireError {
     pub const SERVER_UNKNOWN_METHOD: Self = Self(13u8);
     pub const SERVER_BAD_BODY: Self = Self(14u8);
     pub const SERVER_RESPOND_FAILED: Self = Self(15u8);
+    pub const SERVER_PROXY_LINK_FAILED: Self = Self(16u8);
+    pub const SERVER_PROXY_BAD_RESPONSE: Self = Self(17u8);
 
     pub const KEY: Key = Key::new(
         &crate::interface::KEY_OPTIONS,
@@ -223,6 +234,8 @@ impl core::fmt::Display for WireError {
             }
             WireError::SERVER_BAD_BODY => "bad request body",
             WireError::SERVER_RESPOND_FAILED => "failed to respond",
+            WireError::SERVER_PROXY_LINK_FAILED => "proxy link failed",
+            WireError::SERVER_PROXY_BAD_RESPONSE => "bad response from proxied server",
             _ => "unknown error",
         };
         write!(f, "{what} ({})", self.0)
@@ -243,6 +256,9 @@ impl From<&ServerError> for WireError {
             ServerError::ResponseHeaderSerialize(_) => Self::SERVER_RESPOND_FAILED,
             ServerError::ResponseSerialize(_) => Self::SERVER_RESPOND_FAILED,
             ServerError::RequestOutsideBuffer => Self::SERVER_RESPOND_FAILED,
+            ServerError::Proxy(ProxyError::RequestTooLarge) => Self::SERVER_BAD_BODY,
+            ServerError::Proxy(ProxyError::LinkIo) => Self::SERVER_PROXY_LINK_FAILED,
+            ServerError::Proxy(ProxyError::BadResponse(_)) => Self::SERVER_PROXY_BAD_RESPONSE,
         }
     }
 }
