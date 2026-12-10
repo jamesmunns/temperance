@@ -183,11 +183,11 @@ dependencies = [
 
 [[package]]
 name = "postcard"
-version = "2.0.0-rc.1"
+version = "2.0.0-rc.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "979b68c80dc13c85315b6acf1b7514e73ac57ac262644279dda54c79fc9d6d9b"
+checksum = "95e57b0923300c8f909af99dd787444e7f5a3f196a9bd5e0cd2e90f6b139a13b"
 dependencies = [
- "postcard-core 1.0.0-rc.1",
+ "postcard-core 1.0.0-rc.2",
  "serde_core",
 ]
 
@@ -199,19 +199,19 @@ checksum = "bf7737a8bb36950c96cf9ab4b3a1580d348cfc832f923f3d4b294b7427ea28e3"
 
 [[package]]
 name = "postcard-core"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac14f2594390b9b112fe29914b1094f4cb1c81bcbe25a3a8bea2841908f39a99"
+checksum = "a3a95764abcf6a423c4f198ff7b54d1a8903f6a97292699a45143d34f54bfb8d"
 
 [[package]]
 name = "postcard-derive"
-version = "0.4.0-rc.1"
+version = "0.4.0-rc.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09a27c7c8f7a1393d9ba7f58a0a614dcf51da8aab2c1c98d3d0af404b1d8a129"
+checksum = "31c06aac7a4bc7cc3c5d5cc33007d9cf256215ded84b4ebffc05fd26d97dff3c"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.4",
 ]
 
 [[package]]
@@ -227,11 +227,11 @@ dependencies = [
 
 [[package]]
 name = "postcard-schema"
-version = "0.5.0-rc.1"
+version = "0.5.0-rc.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "302513953fc747789215688cd3b3f81245fa8772be2d391ae9950aa78488728d"
+checksum = "65b74b0132ee7d4a951d7970dfaf4f108113102b600257b918e785959af4a32c"
 dependencies = [
- "postcard-core 1.0.0-rc.1",
+ "postcard-core 1.0.0-rc.2",
  "postcard-derive",
  "serde",
 ]
@@ -418,10 +418,10 @@ dependencies = [
 
 [[package]]
 name = "temperance"
-version = "3.0.0-rc.0"
+version = "3.0.0-rc.1"
 dependencies = [
  "nprpc",
- "postcard 2.0.0-rc.1",
+ "postcard 2.0.0-rc.2",
  "postcard-schema",
  "postcard-schema-ng",
  "serde",
@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "temperance-udp"
-version = "3.0.0-rc.0"
+version = "3.0.0-rc.1"
 dependencies = [
  "postcard-schema",
  "serde",
@@ -475,7 +475,7 @@ name = "udp-api"
 version = "0.1.0"
 dependencies = [
  "insta",
- "postcard 2.0.0-rc.1",
+ "postcard 2.0.0-rc.2",
  "postcard-schema",
  "serde",
  "temperance",
@@ -485,7 +485,7 @@ dependencies = [
 name = "udp-client"
 version = "0.1.0"
 dependencies = [
- "postcard 2.0.0-rc.1",
+ "postcard 2.0.0-rc.2",
  "postcard-schema",
  "temperance",
  "temperance-udp",
@@ -496,7 +496,7 @@ dependencies = [
 name = "udp-server"
 version = "0.1.0"
 dependencies = [
- "postcard 2.0.0-rc.1",
+ "postcard 2.0.0-rc.2",
  "postcard-schema",
  "temperance",
  "temperance-udp",
