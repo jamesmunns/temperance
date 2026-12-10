@@ -247,6 +247,7 @@ pub type SerError = postcard::SerializerError<postcard::BufferFull, core::conver
 pub type DeError = postcard::DeserializerError<postcard::UnexpectedEnd, core::convert::Infallible>;
 
 pub use io::client::{ClientError, ClientIoError};
+pub use io::proxy::{ProxyError, ProxyLink};
 pub use io::server::{Served, ServerError, ServerIoError};
 
 /// Not covered by semver, re-exported items for external macros
@@ -300,6 +301,17 @@ impl<'rqst> RequestRaw<'rqst> {
         // `from_frame` checked the length, but the optimizer can't see that,
         // so this avoids a panic path where it's inlined.
         self.frame.get(wire::HEADER_LEN..).unwrap_or_default()
+    }
+
+    /// The entire request frame, including the header and body
+    pub(crate) fn frame(&self) -> &[u8] {
+        self.frame
+    }
+
+    /// Writes `seqno` into the frame's header, leaving [`hedr`](Self::hedr)
+    /// as-is.
+    pub(crate) fn write_frame_seqno(&mut self, seqno: u16) {
+        wire::Header::write_seqno(self.frame, seqno);
     }
 }
 

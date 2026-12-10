@@ -7,9 +7,13 @@ use postcard_schema::{Schema, key::Key, schema::DataModelType};
 pub use postcard_schema::{impl_schema_table, schema_table_type};
 
 use crate::{
-    Request,
+    Request, RequestRaw,
     interface::{InterfaceInfo, Method, MethodInfo},
-    io::server::ServerError,
+    io::{
+        client,
+        proxy::{ForwardLimits, ProxyLink, forward_one},
+        server::{Dispatched, ServerError},
+    },
     wire::{HEADER_LEN, Header, Operation},
 };
 
@@ -224,6 +228,49 @@ pub const fn flat_names_len(name: &str, info: &InterfaceInfo) -> usize {
         i += 1;
     }
     n
+}
+
+/// The [`ForwardLimits`] of each method of an interface, by method key
+///
+/// `N` must be the number of methods of the interface, or this method will
+/// panic.
+pub const fn method_limits<const N: usize>(info: &InterfaceInfo) -> [(Key, ForwardLimits); N] {
+    assert!(N == info.methods.len());
+    let none = ForwardLimits {
+        max_rqst_frame: None,
+        max_resp_frame: None,
+    };
+    let mut out = [(Key::from_bytes([0u8; 8]), none); N];
+    let mut i = 0;
+    while i < N {
+        out[i] = (
+            info.methods[i].key,
+            ForwardLimits::for_method(&info.methods[i]),
+        );
+        i += 1;
+    }
+    out
+}
+
+/// Forwards the request over `link` if its key is one of `routes`
+///
+/// Returns `Continue` with the untouched `out` buffer if no route matched, so
+/// the request can be offered to the next route.
+#[inline]
+pub fn try_forward<'out, I: client::Io + ?Sized>(
+    link: &mut ProxyLink<I>,
+    routes: &[(Key, ForwardLimits)],
+    rqst_raw: &mut RequestRaw<'_>,
+    out: &'out mut [u8],
+) -> Dispatched<'out> {
+    // Keys are compared as `u64`s as in `interface!`'s dispatch.
+    let key = u64::from_le_bytes(rqst_raw.hedr().key.to_bytes());
+    for (k, limits) in routes {
+        if u64::from_le_bytes(k.to_bytes()) == key {
+            return Dispatched::Break(forward_one(link, *limits, rqst_raw, out));
+        }
+    }
+    Dispatched::Continue(out)
 }
 
 #[cfg(test)]

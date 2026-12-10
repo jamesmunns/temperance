@@ -510,6 +510,259 @@ macro_rules! compose_interfaces {
     };
 }
 
+/// Macro to serve several interfaces from one server, serving some locally and
+/// forwarding the rest to other servers.
+///
+/// Like [`compose_interfaces!`], this produces an interface module with `keys`,
+/// `info` and a `Server` trait covering the methods of every route. `Server` is
+/// implemented for `server` only, and each route declares how its interface
+/// should be served:
+///
+/// * `local`: `server` implements the interface's `Server` trait.
+/// * `proxy(field)`: requests are forwarded over `server.field`, a
+///   [`ProxyLink`] around a client [`Io`], and the other server's response is
+///   sent back.
+///
+/// ## Example
+///
+/// ```rust
+/// use temperance::{ProxyLink, Request, interface, route_interfaces};
+/// use temperance::io::client::Io;
+///
+/// interface! {
+///     mod a {
+///         fn one(u32) -> u32;
+///     }
+/// }
+///
+/// interface! {
+///     mod b {
+///         fn two(u32) -> u32;
+///     }
+/// }
+///
+/// struct Gateway<L> {
+///     b_link: ProxyLink<L>,
+/// }
+///
+/// impl<L> a::Server for Gateway<L> {
+///     fn one(&mut self, rqst: Request<u32>) -> u32 {
+///         *rqst.body
+///     }
+/// }
+///
+/// struct Link;
+/// impl Io for Link {
+///     type Error = ();
+///     fn send_then_receive_raw_frames(&mut self, _: &[u8], _: &mut [u8], _: Option<usize>)
+///         -> Result<usize, ()> { Err(()) }
+///     fn receive_raw_frame(&mut self, _: &mut [u8], _: Option<usize>)
+///         -> Result<Option<usize>, ()> { Ok(None) }
+/// }
+///
+/// route_interfaces! {
+///     mod: gateway,
+///     server: Gateway<Link>,
+///     routes: [
+///         crate::a => local,
+///         crate::b => proxy(b_link),
+///     ]
+/// }
+///
+/// fn main() {}
+/// ```
+///
+/// Routing the same interface twice is a key collision, and fails to build:
+///
+/// ```rust,compile_fail
+/// use temperance::{ProxyLink, Request, interface, route_interfaces};
+/// use temperance::io::client::Io;
+///
+/// interface! {
+///     mod a {
+///         fn one(u32) -> u32;
+///     }
+/// }
+///
+/// struct Gateway<L> {
+///     a_link: ProxyLink<L>,
+/// }
+///
+/// impl<L> a::Server for Gateway<L> {
+///     fn one(&mut self, rqst: Request<u32>) -> u32 {
+///         *rqst.body
+///     }
+/// }
+///
+/// struct Link;
+/// impl Io for Link {
+///     type Error = ();
+///     fn send_then_receive_raw_frames(&mut self, _: &[u8], _: &mut [u8], _: Option<usize>)
+///         -> Result<usize, ()> { Err(()) }
+///     fn receive_raw_frame(&mut self, _: &mut [u8], _: Option<usize>)
+///         -> Result<Option<usize>, ()> { Ok(None) }
+/// }
+///
+/// route_interfaces! {
+///     mod: gateway,
+///     server: Gateway<Link>,
+///     routes: [
+///         crate::a => local,
+///         crate::a => proxy(a_link),
+///     ]
+/// }
+///
+/// fn main() {}
+/// ```
+///
+/// [`compose_interfaces!`]: crate::compose_interfaces
+/// [`Io`]: crate::io::client::Io
+/// [`ProxyLink`]: crate::io::proxy::ProxyLink
+#[macro_export]
+macro_rules! route_interfaces {
+    (
+        mod: $mod_name:ident,
+        server: $server:ty,
+        routes: [
+            $(
+                $($segment:ident)::+ => $kind:ident $(($field:ident))?
+            ),* $(,)?
+        ]
+    ) => {
+        pub mod $mod_name {
+            pub mod keys {
+                use $crate::__private::Key;
+                use super::info::ALL_METHOD_INFOS;
+                const LEN: usize = ALL_METHOD_INFOS.len();
+                pub const ALL_KEYS: &[Key] = &$crate::__private::extract_keys::<LEN>(ALL_METHOD_INFOS);
+            }
+
+            pub mod info {
+                #[allow(unused_imports)]
+                use super::*;
+                use $crate::interface::{MethodInfo, InterfaceInfo};
+
+                /// The name of this interface
+                pub const NAME: &str = stringify!($mod_name);
+
+                pub const ALL_METHOD_INFOS: &[MethodInfo] = {
+                    const SETS: &[&[MethodInfo]] = &[
+                        $(
+                            $($segment)::+::info::INTERFACE_INFO.methods,
+                        )*
+                    ];
+                    const N: usize = $crate::__private::total_len(SETS);
+                    const ARR: [MethodInfo; N] = $crate::__private::flatten(SETS);
+                    &ARR
+                };
+
+                pub const INTERFACE_INFO: InterfaceInfo = InterfaceInfo {
+                    max_request_size: $crate::__private::rqst_body_max_buf_required(ALL_METHOD_INFOS),
+                    max_response_size: $crate::__private::resp_body_max_buf_required(ALL_METHOD_INFOS),
+                    methods: ALL_METHOD_INFOS,
+                };
+            }
+
+            /// Serves each route of this interface, either locally or by forwarding
+            pub trait Server {
+                /// Offers the request to each route in turn, in the order they were listed.
+                ///
+                /// Returns `Continue` with the untouched `output` buffer if the key didn't
+                /// match a method of any route.
+                fn try_dispatch_one<'buf>(
+                    &mut self,
+                    req_raw: &mut $crate::RequestRaw<'_>,
+                    output: &'buf mut [u8],
+                ) -> $crate::io::server::Dispatched<'buf>;
+
+                /// Like [`Server::try_dispatch_one`], but returns `Err(UnknownMethod)` if
+                /// the key didn't match.
+                fn dispatch_one<'buf>(
+                    &mut self,
+                    req_raw: &mut $crate::RequestRaw<'_>,
+                    output: &'buf mut [u8],
+                ) -> Result<&'buf [u8], $crate::ServerError> {
+                    match self.try_dispatch_one(req_raw, output) {
+                        ::core::ops::ControlFlow::Break(res) => res,
+                        ::core::ops::ControlFlow::Continue(_) => Err($crate::ServerError::UnknownMethod),
+                    }
+                }
+
+                /// Receive and serve (at most) one request from the backend.
+                ///
+                /// Like the `serve_one` of an `interface!`'s `Server` trait. A
+                /// request that fails to forward is `Served::Rejected` with a
+                /// `ServerError::Proxy`.
+                fn serve_one<B: $crate::io::server::Backend>(
+                    &mut self,
+                    backend: &mut B,
+                ) -> Result<$crate::io::server::Served, $crate::io::server::ServerIoError<<B::Io as $crate::io::server::Io>::Error>> {
+                    $crate::io::server::serve_one_with_dispatcher::<B>(
+                        backend,
+                        |rqst_raw, resp_buf| self.dispatch_one(rqst_raw, resp_buf)
+                    )
+                }
+            }
+        }
+
+        impl $mod_name::Server for $server {
+            fn try_dispatch_one<'buf>(
+                &mut self,
+                req_raw: &mut $crate::RequestRaw<'_>,
+                output: &'buf mut [u8],
+            ) -> $crate::io::server::Dispatched<'buf> {
+                const _: () = assert!(
+                    $crate::__private::assert_unique($mod_name::keys::ALL_KEYS),
+                    concat!("key collision in routed interface `", stringify!($mod_name), "`"),
+                );
+                const _: () = assert!(
+                    !$crate::__private::contains_key($mod_name::keys::ALL_KEYS, $crate::wire::WireError::KEY),
+                    concat!("a method of routed interface `", stringify!($mod_name), "` has the error key"),
+                );
+
+                // The `@route` arms are a separate expansion, so hygiene keeps
+                // them from naming this function's `self`, `req_raw` and `output`;
+                // they're passed in. Each route hands `output` back on `Continue`,
+                // as in `compose_interfaces!`.
+                $(
+                    let output = match $crate::route_interfaces!(
+                        @route self, req_raw, output, [$($segment)::+] $kind $(($field))?
+                    ) {
+                        ::core::ops::ControlFlow::Break(res) => return ::core::ops::ControlFlow::Break(res),
+                        ::core::ops::ControlFlow::Continue(output) => output,
+                    };
+                )*
+
+                ::core::ops::ControlFlow::Continue(output)
+            }
+        }
+    };
+
+    (@route $self:ident, $rqst:ident, $out:ident, [$($segment:ident)::+] local) => {
+        <Self as $($segment)::+::Server>::try_dispatch_one($self, $rqst, $out)
+    };
+
+    (@route $self:ident, $rqst:ident, $out:ident, [$($segment:ident)::+] proxy($field:ident)) => {
+        $crate::__private::try_forward(
+            &mut $self.$field,
+            const {
+                &$crate::__private::method_limits::<
+                    { $($segment)::+::info::INTERFACE_INFO.methods.len() }
+                >(&$($segment)::+::info::INTERFACE_INFO)
+            },
+            $rqst,
+            $out,
+        )
+    };
+
+    (@route $self:ident, $rqst:ident, $out:ident, [$($segment:ident)::+] $($other:tt)*) => {
+        compile_error!(concat!(
+            "unknown route for `", stringify!($($segment)::+),
+            "`, expected `local` or `proxy(field)`",
+        ))
+    };
+}
+
 /// Defines a `static` containing a flat form of a given interface
 ///
 /// The first form defines a [`FlatInterface`]: the names and schemas of all

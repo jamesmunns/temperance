@@ -4,7 +4,7 @@ use postcard_schema::{Schema, key::Key};
 
 use crate::{
     Response,
-    interface::Method,
+    interface::{Method, MethodInfo},
     io::{Storage, StorageView},
     wire::{HEADER_LEN, Header, HeaderError, Operation, WireError, WireVersion},
 };
@@ -570,11 +570,18 @@ pub(crate) fn read_response_header<'a>(
 
 /// Calculates the largest possible response buffer size
 const fn max_resp_frame<M: Method>() -> Option<usize> {
+    method_max_resp_frame(&M::INFO)
+}
+
+/// The largest response frame of a method, header included
+///
+/// This also fits a [`WireError`], as the server may reply with one instead.
+pub(crate) const fn method_max_resp_frame(info: &MethodInfo) -> Option<usize> {
     let err = match WireError::SCHEMA.max_size() {
         Some(n) => n,
         None => panic!("`WireError` must have a max size"),
     };
-    match M::INFO.resp_schema.max_size() {
+    match info.resp_schema.max_size() {
         Some(n) if n > err => Some(HEADER_LEN + n),
         Some(_) => Some(HEADER_LEN + err),
         None => None,
