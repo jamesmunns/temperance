@@ -127,6 +127,7 @@
 /// as servers are usually embedded systems (without alloc), and clients are
 /// usually full-`std` systems. This might be possible to make symmetrical, but
 /// I bailed because it required complicated changes I didn't need.
+///
 /// [`Backend`]: crate::io::server::Backend
 #[macro_export]
 macro_rules! interface {
