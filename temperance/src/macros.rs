@@ -95,7 +95,7 @@
 ///
 /// This is useful for cases where the server wants to respond with a borrowed
 /// value, like `&[T]`, and the client can receive into a type like `Vec<T>`.
-/// 
+///
 /// Calling the generated `Client` method of the serialize-only interface
 /// fails to build:
 ///
