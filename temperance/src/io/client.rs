@@ -200,7 +200,11 @@ pub trait Backend {
     fn send_then_receive_typed_frames<'rqst, 'resp, M: Method>(
         &'resp mut self,
         rqst: &M::Request<'rqst>,
-    ) -> Result<Response<M::Response<'resp>>, ClientIoError<<Self::Io as Io>::Error>> {
+    ) -> Result<Response<M::Response<'resp>>, ClientIoError<<Self::Io as Io>::Error>>
+    where
+        M::Request<'rqst>: serde::Serialize,
+        M::Response<'resp>: serde::Deserialize<'resp>,
+    {
         let max_resp_frame = const { max_resp_frame::<M>() };
         let RawResponse { hedr, body } = exchange(self, method_key::<M>, max_resp_frame, |buf| {
             postcard::to_slice(rqst, buf)
