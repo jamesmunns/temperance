@@ -1,0 +1,10 @@
+[package]
+name = "proxy-client"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+proxy-api.path = "../proxy-api"
+temperance.path = "../../temperance"
+temperance-udp.path = "../../temperance-udp"
+postcard-schema = { workspace = true, features = ["std"] }
