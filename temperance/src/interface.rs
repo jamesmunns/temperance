@@ -1,7 +1,6 @@
 //! Interface and Interface Methods
 
 use postcard_schema::{Item, Key, Options, Schema, schema::DataModelType};
-use serde::{Deserialize, Serialize};
 
 /// The key options for [`Method::KEY`] and [`WireError::KEY`]
 ///
@@ -11,9 +10,14 @@ use serde::{Deserialize, Serialize};
 pub const KEY_OPTIONS: Options = Options::DEFAULT.with_max_len(true);
 
 /// A trait containing the metadata of a given method of an method
+///
+/// The request and response types only need a [`Schema`]. A server
+/// deserializes requests and serializes responses, and a client does the
+/// opposite. Each side requires its own direction, so a server can respond
+/// with a type that only serializes, such as a borrowed slice.
 pub trait Method {
-    type Request<'rqst>: Schema + Serialize + Deserialize<'rqst>;
-    type Response<'resp>: Schema + Serialize + Deserialize<'resp>;
+    type Request<'rqst>: Schema;
+    type Response<'resp>: Schema;
 
     const NAME: &'static str;
 

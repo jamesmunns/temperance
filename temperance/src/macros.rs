@@ -85,6 +85,48 @@
 ///     -> Result<Served, ServerIoError<<B::Io as Io>::Error>>;
 /// ```
 ///
+/// ## Responses that only serialize
+///
+/// A server's requests must deserialize and its responses serialize, which
+/// is checked where the interface is defined. A response may only serialize,
+/// such as a borrow of the server's own data. A client then receives it with
+/// a twin interface (same module name, same schemas) whose response type is
+/// owned.
+///
+/// This is useful for cases where the server wants to respond with a borrowed
+/// value, like `&[T]`, and the client can receive into a type like `Vec<T>`.
+/// 
+/// Calling the generated `Client` method of the serialize-only interface
+/// fails to build:
+///
+/// ```rust,compile_fail,E0277
+/// use postcard_schema::Schema;
+/// use serde::Serialize;
+/// use temperance::io::client::Backend;
+///
+/// #[derive(Serialize, Schema)]
+/// pub struct Readings<'a> {
+///     pub items: &'a [u32; 4],
+/// }
+///
+/// temperance::interface! {
+///     mod sensors {
+///         fn readings(u8) -> Readings<'resp>;
+///     }
+/// }
+///
+/// fn call<B: Backend>(client: &mut B) {
+///     use sensors::Client as _;
+///     let _ = client.readings(&1);
+/// }
+/// # fn main() {}
+/// ```
+///
+/// If you need the opposite: a client that has requests that can only be
+/// serialized (e.g. a `&[T]` request), please open an issue. This was skipped
+/// as servers are usually embedded systems (without alloc), and clients are
+/// usually full-`std` systems. This might be possible to make symmetrical, but
+/// I bailed because it required complicated changes I didn't need.
 /// [`Backend`]: crate::io::server::Backend
 #[macro_export]
 macro_rules! interface {
@@ -313,7 +355,11 @@ macro_rules! interface {
                         -> Result<
                             $crate::Response<$resp_ty>,
                             $crate::ClientIoError<<Self::Io as $crate::io::client::Io>::Error>
-                        > {
+                        >
+                    where
+                        <methods::$mthd as $crate::interface::Method>::Request<'rqst>: $crate::__private::Serialize,
+                        <methods::$mthd as $crate::interface::Method>::Response<'resp>: $crate::__private::Deserialize<'resp>,
+                    {
                             self.send_then_receive_typed_frames::<methods::$mthd>(
                                 rqst,
                             )

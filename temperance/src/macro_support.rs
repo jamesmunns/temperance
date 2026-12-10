@@ -166,6 +166,8 @@ where
     // This is a hrtb lifetime because we choose the lifetime inside of this
     // function, rather than based on something passed in like 'rqst or 'resp.
     F: for<'here> FnOnce(Request<'here, M::Request<'rqst>>) -> M::Response<'resp>,
+    M::Request<'rqst>: serde::Deserialize<'rqst>,
+    M::Response<'resp>: serde::Serialize,
 {
     // Deserialize
     let (body, rest): (M::Request<'_>, _) =
