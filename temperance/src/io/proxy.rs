@@ -88,7 +88,7 @@ impl ForwardLimits {
     /// the other server may reply with one instead.
     pub const fn for_method(info: &MethodInfo) -> Self {
         Self {
-            max_rqst_frame: match info.req_schema.max_size() {
+            max_rqst_frame: match info.rqst_schema.max_size() {
                 Some(n) => Some(HEADER_LEN + n),
                 None => None,
             },

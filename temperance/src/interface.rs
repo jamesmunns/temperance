@@ -50,7 +50,7 @@ pub trait Method {
     const INFO: MethodInfo = MethodInfo {
         name: Self::NAME,
         key: Self::KEY,
-        req_schema: <Self::Request<'static> as Schema>::SCHEMA,
+        rqst_schema: <Self::Request<'static> as Schema>::SCHEMA,
         resp_schema: <Self::Response<'static> as Schema>::SCHEMA,
     };
 }
@@ -60,7 +60,7 @@ pub trait Method {
 pub struct MethodInfo {
     pub name: &'static str,
     pub key: Key,
-    pub req_schema: &'static DataModelType,
+    pub rqst_schema: &'static DataModelType,
     pub resp_schema: &'static DataModelType,
 }
 

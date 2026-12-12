@@ -61,7 +61,7 @@ pub const fn rqst_body_max_buf_required(infos: &[MethodInfo]) -> Option<usize> {
     let mut max = 0;
     let mut i = 0;
     while i < infos.len() {
-        let Some(m) = infos[i].req_schema.max_size() else {
+        let Some(m) = infos[i].rqst_schema.max_size() else {
             return None;
         };
         if m > max {
@@ -110,7 +110,7 @@ pub const fn flatten<const N: usize>(sets: &[&[MethodInfo]]) -> [MethodInfo; N] 
     const PLACEHOLDER: MethodInfo = MethodInfo {
         name: "",
         key: Key::from_bytes([0; 8]),
-        req_schema: &DataModelType::Unit,
+        rqst_schema: &DataModelType::Unit,
         resp_schema: &DataModelType::Unit,
     };
 
@@ -209,7 +209,7 @@ pub const fn flat_schemas<const N: usize>(info: &InterfaceInfo) -> [&'static Dat
     let mut out = [&DataModelType::Unit; N];
     let mut i = 0;
     while i < info.methods.len() {
-        out[2 * i] = info.methods[i].req_schema;
+        out[2 * i] = info.methods[i].rqst_schema;
         out[2 * i + 1] = info.methods[i].resp_schema;
         i += 1;
     }

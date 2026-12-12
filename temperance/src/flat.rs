@@ -351,7 +351,7 @@ mod decode {
     pub struct OwnedMethodInfo {
         pub name: String,
         pub key: Key,
-        pub req_schema: OwnedDataModelType,
+        pub rqst_schema: OwnedDataModelType,
         pub resp_schema: OwnedDataModelType,
     }
 
@@ -519,20 +519,20 @@ mod decode {
 
             let mut methods = Vec::with_capacity(self.methods.len());
             for m in &self.methods {
-                let req = ty(m.rqst)?;
+                let rqst = ty(m.rqst)?;
                 let resp = ty(m.resp)?;
                 let key = Key::new_owned(
                     &crate::interface::KEY_OPTIONS,
                     &[
                         OwnedItem::String(&m.name),
-                        OwnedItem::Schema(req),
+                        OwnedItem::Schema(rqst),
                         OwnedItem::Schema(resp),
                     ],
                 );
                 methods.push(OwnedMethodInfo {
                     name: m.name.clone(),
                     key,
-                    req_schema: req.clone(),
+                    rqst_schema: rqst.clone(),
                     resp_schema: resp.clone(),
                 });
             }
@@ -540,7 +540,7 @@ mod decode {
             Ok(OwnedInterfaceInfo {
                 name: self.name.clone(),
                 wire_version,
-                max_request_size: max_body(methods.iter().map(|m| &m.req_schema), 0),
+                max_request_size: max_body(methods.iter().map(|m| &m.rqst_schema), 0),
                 // A response may be a `WireError` instead.
                 max_response_size: max_body(
                     methods.iter().map(|m| &m.resp_schema),

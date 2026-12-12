@@ -391,7 +391,7 @@ fn routes_to_the_right_link() {
 }
 
 fn rqst_frame_max<M: Method>() -> usize {
-    HEADER_LEN + M::INFO.req_schema.max_size().unwrap()
+    HEADER_LEN + M::INFO.rqst_schema.max_size().unwrap()
 }
 
 fn resp_frame_max<M: Method>() -> usize {
