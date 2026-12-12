@@ -30,7 +30,7 @@
 /// // We use the `mod` keyword because we generate a Rust `mod` with
 /// // the given name, containing various `trait`s and `const` metadata.
 /// interface! {
-///     /// Module level comments are supported, and will be places on the
+///     /// Module level comments are supported, and will be placed on the
 ///     /// generated module.
 ///     mod example {
 ///         /// Doc comments are also supported on the interface methods
@@ -46,24 +46,23 @@
 ///         fn mult_three(u32) -> u32;
 ///
 ///         /// We can also use `cfg` features to abstract over systems that do
-///         /// or don't have a heap. We support "type punning", any type that
-///         /// is string-shaped has the same schema, and therefore is
+///         /// or don't have a heap. We support "type punning": any
+///         /// string-shaped type has the same schema and is therefore
 ///         /// compatible, even if the systems hold them differently.
 ///         ///
-///         /// On our no-std system, we will use a borrowed string with a
-///         /// bounded max len of 3 elements, enough to convert the `u8` to
-///         /// text. We can use the `'resp` lifetime to for borrowed responses.
+///         /// On our no-std system we use a borrowed string with a max
+///         /// len of 3, which is enough to hold a `u8` as text. We can use the
+///         /// `'resp` lifetime for borrowed responses.
 ///         #[cfg(not(feature = "std"))]
 ///         fn to_string(u8) -> postcard_schema::max_len::MaxLenStr<'resp, 3>;
 ///
-///         /// On a hosted machine, we might not want to borrow our data, and
-///         /// instead directly heap-allocate the response instead. Notice how
-///         /// We don't include the lifetime here, because the response will
-///         /// be owned, and not borrowed.
+///         /// On a hosted machine we might not want to borrow our data
+///         /// and heap-allocate the response instead. Notice that we don't
+///         /// include the lifetime here because the response is owned rather
+///         /// than borrowed.
 ///         ///
-///         /// You can also use types like `heapless::Vec<u32, N>` (on no-std)
-///         /// non-borrowed collections, and then use `std::vec::Vec<u32>` on
-///         /// the hosted machine.
+///         /// You can also use owned collections like `heapless::Vec<u32, N>`
+///         /// on no-std and `std::vec::Vec<u32>` on the hosted machine.
 ///         #[cfg(feature = "std")]
 ///         fn to_string(u8) -> postcard_schema::max_len::MaxLenString<3>;
 ///
@@ -76,8 +75,8 @@
 ///
 /// ## Serving
 ///
-/// The generated `Server` trait has one required method per interface method,
-/// and a provided `serve_one` method, which receives and serves at most one
+/// The generated `Server` trait has one required method per interface method.
+/// It also provides a `serve_one` method that receives and serves at most one
 /// request from a [`Backend`]:
 ///
 /// ```rust,ignore
@@ -87,14 +86,14 @@
 ///
 /// ## Responses that only serialize
 ///
-/// A server's requests must deserialize and its responses serialize, which
-/// is checked where the interface is defined. A response may only serialize,
-/// such as a borrow of the server's own data. A client then receives it with
-/// a twin interface (same module name, same schemas) whose response type is
-/// owned.
+/// A server's requests must deserialize and its responses must serialize. This
+/// is checked where the interface is defined. A response type may only
+/// serialize, like a borrow of the server's own data. A client then receives it
+/// with a twin interface (with the same module name and schemas) whose response
+/// type is owned.
 ///
-/// This is useful for cases where the server wants to respond with a borrowed
-/// value, like `&[T]`, and the client can receive into a type like `Vec<T>`.
+/// This is useful when the server wants to respond with a borrowed value like
+/// `&[T]` and the client can receive into a type like `Vec<T>`.
 ///
 /// Calling the generated `Client` method of the serialize-only interface
 /// fails to build:
@@ -201,7 +200,7 @@ macro_rules! interface {
                 );
             }
 
-            /// The `info` module contains metadata about the interface itself.
+            /// The `info` module contains metadata about the interface itself
             ///
             /// You don't usually need to use these items directly.
             pub mod info {
@@ -313,14 +312,13 @@ macro_rules! interface {
                     }
                 }
 
-                /// Receive and serve (at most) one request from the backend.
-                ///
+                /// Receives and serves (at most) one request from the backend
                 ///
                 /// The returned [`Served`] reports what was done with the request:
                 ///
                 /// * [`Served::Idle`]: no request was ready, nothing was sent.
                 /// * [`Served::Responded`]: a request was dispatched, and its response sent.
-                /// * [`Served::Rejected`]: a frame was received but could not be served the
+                /// * [`Served::Rejected`]: a frame was received but could not be served; the
                 ///   reason is returned as a [`ServerError`], and the client is sent a
                 ///   [`WireError`].
                 ///
@@ -373,7 +371,7 @@ macro_rules! interface {
     };
 }
 
-/// Macro to combine multiple interfaces into a single composite interface.
+/// Macro to combine multiple interfaces into a single composite interface
 ///
 /// Produces the same module structure as the [`interface!`] macro. This does
 /// NOT include the `Client` trait, it is still necessary to pull individual
@@ -381,15 +379,56 @@ macro_rules! interface {
 ///
 /// ## Example
 ///
-/// ```rust,ignore
-/// compose_interfaces! {
-///      mod: composite,
-///      interfaces: [
-///          basic,
-///          two,
-///          ops,
-///      ]
+/// ```rust
+/// use temperance::{Request, Served, compose_interfaces, interface};
+/// use temperance::io::server::Backend;
+///
+/// interface! {
+///     mod math {
+///         fn double(u32) -> u32;
+///     }
 /// }
+///
+/// interface! {
+///     mod sign {
+///         fn negate(i32) -> i32;
+///     }
+/// }
+///
+/// compose_interfaces! {
+///     mod: both,
+///     interfaces: [
+///         crate::math,
+///         crate::sign,
+///     ]
+/// }
+///
+/// struct ServerImpl;
+///
+/// impl math::Server for ServerImpl {
+///     fn double(&mut self, rqst: Request<u32>) -> u32 {
+///         *rqst.body * 2
+///     }
+/// }
+///
+/// impl sign::Server for ServerImpl {
+///     fn negate(&mut self, rqst: Request<i32>) -> i32 {
+///         -*rqst.body
+///     }
+/// }
+///
+/// // `ServerImpl` implements the `Server` traits of both interfaces, so it
+/// // gets `both::Server` and serves requests for either one.
+/// fn serve<B: Backend>(backend: &mut B) {
+///     use both::Server as _;
+///     match ServerImpl.serve_one(backend) {
+///         Ok(Served::Rejected(e)) => println!("rejected: {e}"),
+///         Ok(_) => {}
+///         Err(e) => println!("error: {e:?}"),
+///     }
+/// }
+///
+/// fn main() {}
 /// ```
 #[macro_export]
 macro_rules! compose_interfaces {
@@ -401,14 +440,20 @@ macro_rules! compose_interfaces {
             ),* $(,)?
         ]
     ) => {
+        #[doc = concat!("`", stringify!($mod_name), "` composite interface definition")]
         pub mod $mod_name {
+            /// Calculated keys for all methods in this interface
             pub mod keys {
                 use $crate::__private::Key;
                 use super::info::ALL_METHOD_INFOS;
                 const LEN: usize = ALL_METHOD_INFOS.len();
+                /// All calculated [`Key`]s used for methods in this interface
                 pub const ALL_KEYS: &[Key] = &$crate::__private::extract_keys::<LEN>(ALL_METHOD_INFOS);
             }
 
+            /// The `info` module contains metadata about the interface itself
+            ///
+            /// You don't usually need to use these items directly.
             pub mod info {
                 #[allow(unused_imports)]
                 use super::*;
@@ -417,6 +462,7 @@ macro_rules! compose_interfaces {
                 /// The name of this interface
                 pub const NAME: &str = stringify!($mod_name);
 
+                /// A list of [`MethodInfo`] for all methods of this interface
                 pub const ALL_METHOD_INFOS: &[MethodInfo] = {
                     const SETS: &[&[MethodInfo]] = &[
                         $(
@@ -428,6 +474,8 @@ macro_rules! compose_interfaces {
                     &ARR
                 };
 
+                /// Information about the interface, including the list of all methods
+                /// and the max request/response body size (NOT including any headers!).
                 pub const INTERFACE_INFO: InterfaceInfo = InterfaceInfo {
                     max_request_size: $crate::__private::rqst_body_max_buf_required(ALL_METHOD_INFOS),
                     max_response_size: $crate::__private::resp_body_max_buf_required(ALL_METHOD_INFOS),
@@ -435,8 +483,9 @@ macro_rules! compose_interfaces {
                 };
             }
 
+            #[doc = concat!("The `", stringify!($mod_name), "` composite interface server trait")]
             pub trait Server {
-                /// Dispatches to the first composed interface with a matching method.
+                /// Dispatches to the first composed interface with a matching method
                 ///
                 /// Returns `Continue` with the untouched `output` buffer if the key
                 /// didn't match a method of any of the composed interfaces.
@@ -459,19 +508,18 @@ macro_rules! compose_interfaces {
                     }
                 }
 
-                /// Receive and serve (at most) one request from the backend.
+                /// Receives and serves (at most) one request from the backend
                 ///
                 /// The returned [`Served`] reports what was done with the request:
                 ///
                 /// * [`Served::Idle`]: no request was ready, nothing was sent.
                 /// * [`Served::Responded`]: a request was dispatched, and its response sent.
-                /// * [`Served::Rejected`]: a frame was received but could not be served the
+                /// * [`Served::Rejected`]: a frame was received but could not be served; the
                 ///   reason is returned as a [`ServerError`], and the client is sent a
                 ///   [`WireError`].
                 ///
                 /// `Err` is only returned when the I/O exchange itself fails.
                 ///
-                /// [`Backend`]: crate::io::server::Backend
                 /// [`Served`]: crate::io::server::Served
                 /// [`Served::Idle`]: crate::io::server::Served::Idle
                 /// [`Served::Responded`]: crate::io::server::Served::Responded
@@ -489,30 +537,10 @@ macro_rules! compose_interfaces {
                 }
             }
 
-            // This blanket impl doesn't prevent proxying, because it's only
-            // implemented for T's that implement ALL sub-server traits.
-            //
-            // If we have three interfaces A, B, C; and the server implements
-            // A and B as a server, and wants to proxy C, it *won't* automatically
-            // get this impl, and still allows for a separate `declare proxies`
-            // macro that looks like:
-            //
-            // ```rust
-            // server_impl! {
-            //      impl composite::Server for ServerImpl {
-            //          // These are handled by ServerImpl's normal impls, and
-            //          // calls `dispatch_one` like we do in this macro below
-            //          crate::a => self,
-            //          crate::b => self,
-            //
-            //          // This requires that ServerImpl holds a `c_client` that
-            //          // implements the `c::Client` trait, and calls some kind
-            //          // of raw proxy method on the client trait that skips
-            //          // the serialization/deserialization steps.
-            //          crate::c => proxy(self.c_client),
-            //      }
-            // }
-            // ```
+            // This blanket impl only covers types that implement the `Server`
+            // traits of all the composed interfaces. A server that serves some
+            // interfaces itself and forwards the rest to other servers
+            // uses `route_interfaces!` instead.
             impl<T> Server for T
             where
                 $(T: $($segment)::+::Server,)*
@@ -534,9 +562,9 @@ macro_rules! compose_interfaces {
                     );
 
                     $(
-                        // We know that all keys are unique, so instead of pre-checking whether a
-                        // sub-interface can handle a request, we just give it to each sub-interface
-                        // one at a time until one handles it, or we have exhausted all of them.
+                        // All keys are unique, so we don't pre-check whether a sub-interface
+                        // can handle a request. We give it to each sub-interface in turn until one
+                        // handles it or none are left.
                         //
                         // A sub-interface that doesn't handle the request hands the output buffer
                         // back to us by value. Checking the result of a plain `dispatch_one` for
@@ -561,14 +589,14 @@ macro_rules! compose_interfaces {
 /// forwarding the rest to other servers.
 ///
 /// Like [`compose_interfaces!`], this produces an interface module with `keys`,
-/// `info` and a `Server` trait covering the methods of every route. `Server` is
-/// implemented for `server` only, and each route declares how its interface
-/// should be served:
+/// `info` and a `Server` trait covering the methods of all routes. `Server` is
+/// implemented for `server` only. Each route declares how its
+/// interface should be served:
 ///
 /// * `local`: `server` implements the interface's `Server` trait.
-/// * `proxy(field)`: requests are forwarded over `server.field`, a
-///   [`ProxyLink`] around a client [`Io`], and the other server's response is
-///   sent back.
+/// * `proxy(field)`: requests are forwarded over `server.field` and the
+///   other server's response is sent back. The field is a [`ProxyLink`] around
+///   a client [`Io`].
 ///
 /// ## Example
 ///
@@ -676,14 +704,20 @@ macro_rules! route_interfaces {
             ),* $(,)?
         ]
     ) => {
+        #[doc = concat!("`", stringify!($mod_name), "` routed interface definition")]
         pub mod $mod_name {
+            /// Calculated keys for all methods in this interface
             pub mod keys {
                 use $crate::__private::Key;
                 use super::info::ALL_METHOD_INFOS;
                 const LEN: usize = ALL_METHOD_INFOS.len();
+                /// All calculated [`Key`]s used for methods in this interface
                 pub const ALL_KEYS: &[Key] = &$crate::__private::extract_keys::<LEN>(ALL_METHOD_INFOS);
             }
 
+            /// The `info` module contains metadata about the interface itself
+            ///
+            /// You don't usually need to use these items directly.
             pub mod info {
                 #[allow(unused_imports)]
                 use super::*;
@@ -692,6 +726,7 @@ macro_rules! route_interfaces {
                 /// The name of this interface
                 pub const NAME: &str = stringify!($mod_name);
 
+                /// A list of [`MethodInfo`] for all methods of this interface
                 pub const ALL_METHOD_INFOS: &[MethodInfo] = {
                     const SETS: &[&[MethodInfo]] = &[
                         $(
@@ -703,6 +738,8 @@ macro_rules! route_interfaces {
                     &ARR
                 };
 
+                /// Information about the interface, including the list of all methods
+                /// and the max request/response body size (NOT including any headers!).
                 pub const INTERFACE_INFO: InterfaceInfo = InterfaceInfo {
                     max_request_size: $crate::__private::rqst_body_max_buf_required(ALL_METHOD_INFOS),
                     max_response_size: $crate::__private::resp_body_max_buf_required(ALL_METHOD_INFOS),
@@ -712,7 +749,7 @@ macro_rules! route_interfaces {
 
             /// Serves each route of this interface, either locally or by forwarding
             pub trait Server {
-                /// Offers the request to each route in turn, in the order they were listed.
+                /// Offers the request to each route in turn, in the order they were listed
                 ///
                 /// Returns `Continue` with the untouched `output` buffer if the key didn't
                 /// match a method of any route.
@@ -735,11 +772,28 @@ macro_rules! route_interfaces {
                     }
                 }
 
-                /// Receive and serve (at most) one request from the backend.
+                /// Receives and serves (at most) one request from the backend
                 ///
-                /// Like the `serve_one` of an `interface!`'s `Server` trait. A
-                /// request that fails to forward is `Served::Rejected` with a
-                /// `ServerError::Proxy`.
+                /// The returned [`Served`] reports what was done with the request:
+                ///
+                /// * [`Served::Idle`]: no request was ready, nothing was sent.
+                /// * [`Served::Responded`]: a request was dispatched, and its response sent.
+                /// * [`Served::Rejected`]: a frame was received but could not be served; the
+                ///   reason is returned as a [`ServerError`], and the client is sent a
+                ///   [`WireError`].
+                ///
+                /// A request that fails to forward is [`Served::Rejected`] with a
+                /// [`ServerError::Proxy`].
+                ///
+                /// `Err` is only returned when the I/O exchange itself fails.
+                ///
+                /// [`Served`]: crate::io::server::Served
+                /// [`Served::Idle`]: crate::io::server::Served::Idle
+                /// [`Served::Responded`]: crate::io::server::Served::Responded
+                /// [`Served::Rejected`]: crate::io::server::Served::Rejected
+                /// [`ServerError`]: crate::io::server::ServerError
+                /// [`ServerError::Proxy`]: crate::io::server::ServerError::Proxy
+                /// [`WireError`]: crate::wire::WireError
                 fn serve_one<B: $crate::io::server::Backend>(
                     &mut self,
                     backend: &mut B,
@@ -768,9 +822,10 @@ macro_rules! route_interfaces {
                 );
 
                 // The `@route` arms are a separate expansion, so hygiene keeps
-                // them from naming this function's `self`, `rqst_raw` and `output`;
-                // they're passed in. Each route hands `output` back on `Continue`,
-                // as in `compose_interfaces!`.
+                // them from naming this function's `self`, `rqst_raw` and
+                // `output`. They're passed in instead. Each route hands
+                // `output`
+                // back on `Continue` as in `compose_interfaces!`.
                 $(
                     let output = match $crate::route_interfaces!(
                         @route self, rqst_raw, output, [$($segment)::+] $kind $(($field))?
@@ -812,15 +867,16 @@ macro_rules! route_interfaces {
 
 /// Defines a `static` containing a flat form of a given interface
 ///
-/// The first form defines a [`FlatInterface`]: the names and schemas of all
-/// methods of the interface, de-duplicated, with no references. This makes it
-/// suitable for placing in a non-loaded (debug only) linker section, to be read
-/// out of the binary by a debugger. See the [`flat`] module for more details.
+/// The first form defines a [`FlatInterface`]: the de-duplicated names and
+/// schemas of all methods of the interface with no references. This makes it
+/// suitable for placing in a non-loaded (debug only) linker section to be
+/// read out of the binary by a debugger. See the [`flat`] module for more
+/// details.
 ///
 /// The second form defines the flat bytes: the postcard encoding of that
 /// [`FlatInterface`], as a `[u8; N]` with `N` inferred. It's written as `[u8; _]`.
 ///
-/// Attributes, such as `#[used]` or `#[unsafe(link_section = "...")]`, are
+/// Attributes like `#[used]` or `#[unsafe(link_section = "...")]` are
 /// applied to the `static`.
 ///
 /// ```rust
@@ -948,7 +1004,9 @@ macro_rules! autobuffer {
     ($name:ident, $($segment:ident)::+) => {
         #[doc = concat!("Automatically sized buffers for the `", stringify!($($segment)::+), "` interface")]
         pub struct $name {
+            /// Room for the largest request frame including its header
             pub rqst_buf: [u8; Self::_RQST_SIZE],
+            /// Room for the largest response frame including its header
             pub resp_buf: [u8; Self::_RESP_SIZE],
         }
 
@@ -963,6 +1021,7 @@ macro_rules! autobuffer {
             const _RQST_SIZE: usize = Self::_HDR_SIZE + Self::_RQST_BODY_SIZE;
             const _RESP_SIZE: usize = Self::_HDR_SIZE + Self::_RESP_BODY_SIZE;
 
+            /// Returns zeroed buffers
             pub const fn new() -> Self {
                 Self {
                     rqst_buf: [0u8; Self::_RQST_SIZE],
@@ -987,9 +1046,9 @@ macro_rules! autobuffer {
 /// [`WireError::KEY_V1`](crate::wire::WireError::KEY_V1).
 ///
 /// A `legacy-keys` client could otherwise send a new method's v1 key to an old
-/// server that uses the same v1 key for a different method. This is a macro,
-/// rather than a function, so the `cfg` is checked against `temperance`'s
-/// features, not those of the crate using `interface!`.
+/// server that uses the same v1 key for a different method. This is a macro
+/// rather than a function so that the `cfg` is checked against
+/// `temperance`'s features instead of those of the crate using `interface!`.
 ///
 /// [`WireVersion::V1`]: crate::wire::WireVersion::V1
 #[doc(hidden)]

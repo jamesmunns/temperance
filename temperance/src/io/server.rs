@@ -22,28 +22,39 @@ pub struct ReceivedFrame<T> {
 #[derive(Debug, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ServerError {
-    #[error("received a frame, but failed to deserialize a [`Header`] from the frame")]
+    /// The request header could not be read for a reason other than its version
+    #[error("received a frame, but failed to deserialize a header from the frame")]
     RequestHeaderDeserialize(#[source] HeaderError),
+    /// The frame received is not a request
     #[error("received a request with an unexpected operation field")]
     RequestWrongOperation,
-    #[error("received a request with an unexpected version field.")]
+    /// The request's wire version is not [`WireVersion::CURRENT`]
+    #[error("received a request with an unexpected version field")]
     RequestVersionMismatch,
+    /// No method of the server has the request's key
     #[error(
         "received a request for a `Method`'s `Key` that this server is not capable of handling"
     )]
     UnknownMethod,
+    /// The request body could not be deserialized as the method's request type
     #[error(
         "received a frame and deserialized the header, but failed to deserialize the request body"
     )]
     RequestBodyDeserialize(#[source] crate::DeError),
+    /// Extra bytes followed the deserialized request body
     #[error("deserialized the request body, but the frame contained extra bytes after it")]
     RequestBodyTrailingBytes,
+    /// The response header didn't fit in the response buffer
     #[error("failed to serialize the header of a response")]
     ResponseHeaderSerialize(#[source] HeaderError),
+    /// The response body could not be serialized into the response buffer
     #[error("failed to serialize a response after processing a request")]
     ResponseSerialize(#[source] crate::SerError),
+    /// The [`Io`] reported a request frame longer than the request buffer
     #[error("the `Io` reported a request frame longer than the request buffer")]
     RequestOutsideBuffer,
+    /// A `proxy` route of [`route_interfaces!`](crate::route_interfaces) failed
+    /// to forward the request
     #[error("failed to forward a request to another server")]
     Proxy(#[source] ProxyError),
 }
@@ -52,8 +63,11 @@ pub enum ServerError {
 #[derive(Debug, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ServerIoError<E> {
+    /// The server could not produce a response or even an error response to
+    /// send
     #[error("the server failed to produce a frame to send")]
     Server(#[from] ServerError),
+    /// The [`Io`] failed
     #[error("an error with the underlying `Io` implementation")]
     Io(#[source] E),
 }
@@ -62,6 +76,41 @@ pub enum ServerIoError<E> {
 ///
 /// This interface is responsible for receiving a request frame from the
 /// client, and sending a response frame.
+///
+/// For example, an `Io` over a bound UDP socket. The [`Io::Meta`] is the
+/// client's address, so the response goes back to the client that sent the
+/// request. [`temperance-udp`](https://docs.rs/temperance-udp) provides this one
+/// ready-made.
+///
+/// ```rust
+/// use std::net::{SocketAddr, UdpSocket};
+/// use temperance::ServerIoError;
+/// use temperance::io::server::{Io, ReceivedFrame};
+///
+/// struct Udp(UdpSocket);
+///
+/// impl Io for Udp {
+///     type Meta = SocketAddr;
+///     type Error = std::io::Error;
+///
+///     fn recv_one_frame_raw(
+///         &mut self,
+///         incoming: &mut [u8],
+///     ) -> Result<Option<ReceivedFrame<SocketAddr>>, ServerIoError<Self::Error>> {
+///         let (len, peer) = self.0.recv_from(incoming).map_err(ServerIoError::Io)?;
+///         Ok(Some(ReceivedFrame { meta: peer, len }))
+///     }
+///
+///     fn send_one_frame_raw(
+///         &mut self,
+///         meta: SocketAddr,
+///         frame: &[u8],
+///     ) -> Result<(), ServerIoError<Self::Error>> {
+///         self.0.send_to(frame, meta).map_err(ServerIoError::Io)?;
+///         Ok(())
+///     }
+/// }
+/// ```
 pub trait Io {
     /// Metadata, like the peer address for UDP
     type Meta;
@@ -69,7 +118,7 @@ pub trait Io {
     /// The I/O specific error type
     type Error: Debug;
 
-    /// Receive a single raw frame, containing a serialized header and body.
+    /// Receives a single raw frame, containing a serialized header and body
     ///
     /// The frame must be written to the start of `incoming`, and its length
     /// returned.
@@ -78,7 +127,7 @@ pub trait Io {
         incoming: &mut [u8],
     ) -> Result<Option<ReceivedFrame<Self::Meta>>, ServerIoError<Self::Error>>;
 
-    /// Transmit a single raw frame, containing a serialized header and body.
+    /// Transmits a single raw frame, containing a serialized header and body
     ///
     /// The frame is transmitted with a copy of the [`Io::Meta`] that was
     /// obtained from the previous call to [`Io::recv_one_frame_raw`],
@@ -93,16 +142,90 @@ pub trait Io {
 // TODO: "Backend" isn't a very meaningful name. Come up with a name that better
 // gets across that this contains room for ser/de as well as the I/O portion of
 // the work.
+/// The [`Storage`] and [`Io`] a server needs to serve requests
+///
+/// For example, a server with buffers from [`autobuffer!`](crate::autobuffer)
+/// and the UDP [`Io`] shown there, serving requests in a loop:
+///
+/// ```rust,no_run
+/// use temperance::io::server::Backend;
+/// use temperance::{Request, Served, autobuffer, interface};
+/// # use std::net::SocketAddr;
+/// # use temperance::ServerIoError;
+/// # use temperance::io::server::{Io, ReceivedFrame};
+/// # struct Udp(std::net::UdpSocket);
+/// # impl Io for Udp {
+/// #     type Meta = SocketAddr;
+/// #     type Error = std::io::Error;
+/// #     fn recv_one_frame_raw(&mut self, i: &mut [u8])
+/// #         -> Result<Option<ReceivedFrame<SocketAddr>>, ServerIoError<std::io::Error>> {
+/// #         let (len, meta) = self.0.recv_from(i).map_err(ServerIoError::Io)?;
+/// #         Ok(Some(ReceivedFrame { meta, len }))
+/// #     }
+/// #     fn send_one_frame_raw(&mut self, meta: SocketAddr, f: &[u8])
+/// #         -> Result<(), ServerIoError<std::io::Error>> {
+/// #         self.0.send_to(f, meta).map(drop).map_err(ServerIoError::Io)
+/// #     }
+/// # }
+///
+/// interface! {
+///     mod example {
+///         fn echo(u32) -> u32;
+///     }
+/// }
+///
+/// autobuffer!(ExampleBufs, example);
+///
+/// struct MyBackend {
+///     bufs: ExampleBufs,
+///     io: Udp,
+/// }
+///
+/// impl Backend for MyBackend {
+///     type Storage = ExampleBufs;
+///     type Io = Udp;
+///
+///     fn parts(&mut self) -> (&mut ExampleBufs, &mut Udp) {
+///         (&mut self.bufs, &mut self.io)
+///     }
+/// }
+///
+/// struct EchoServer;
+///
+/// impl example::Server for EchoServer {
+///     fn echo(&mut self, rqst: Request<u32>) -> u32 {
+///         *rqst.body
+///     }
+/// }
+///
+/// fn main() -> std::io::Result<()> {
+///     use example::Server as _;
+///     let mut backend = MyBackend {
+///         bufs: ExampleBufs::new(),
+///         io: Udp(std::net::UdpSocket::bind("127.0.0.1:5500")?),
+///     };
+///     loop {
+///         match EchoServer.serve_one(&mut backend) {
+///             Ok(Served::Rejected(e)) => println!("rejected: {e}"),
+///             Ok(_) => {}
+///             Err(e) => println!("error: {e:?}"),
+///         }
+///     }
+/// }
+/// ```
 pub trait Backend {
+    /// The [`Storage`] implementation used by this [`Backend`]
     type Storage: Storage;
+    /// The [`Io`] implementation used by this [`Backend`]
     type Io: Io;
+    /// Returns the [`Storage`] and [`Io`] components of this backend
     fn parts(&mut self) -> (&mut Self::Storage, &mut Self::Io);
 }
 
-/// The outcome of a `Server::try_dispatch_one` call.
+/// The outcome of a `Server::try_dispatch_one` call
 ///
-/// You don't usually need to touch this, and should prefer using `dispatch_one`
-/// instead, which returns a `Result`.
+/// You don't usually need to touch this. Prefer `dispatch_one`, which returns a
+/// `Result`.
 ///
 /// * `Break`: the request was for one of the server's methods. Contains the
 ///   serialized response frame, or the error that occurred while handling it.
@@ -110,7 +233,7 @@ pub trait Backend {
 ///   the untouched output buffer, so the request can be offered elsewhere.
 pub type Dispatched<'out> = ControlFlow<Result<&'out [u8], ServerError>, &'out mut [u8]>;
 
-/// What a call to `serve_one` did.
+/// What a call to `serve_one` did
 ///
 /// Returned by [`serve_one_with_dispatcher`], and by the `Server::serve_one`
 /// methods generated by [`interface!`](crate::interface!) and
@@ -131,9 +254,8 @@ pub enum Served {
 
 /// Transmits an error response to the client the request came from
 ///
-/// We may or may not have a sequence number, depending on whether decoding of
-/// the incoming header was successful or not, and at what stage the error
-/// occurred.
+/// Whether we have a sequence number depends on whether the incoming header
+/// could be decoded and at what stage the error occurred.
 ///
 /// The error response will have the `ErrorResponse` method type and the
 /// `WireError::KEY`. The sequence number is `seqno`, or `0` if it isn't
@@ -164,13 +286,12 @@ fn send_error<I: Io + ?Sized>(
     io.send_one_frame_raw(meta, &resp_buf[..HEADER_LEN + body_len])
 }
 
-/// Serve a single response with the given server dispatcher function
+/// Receives and serves (at most) one request with the given dispatcher function
 ///
-/// On success, [`Served`] is returned, reporting whether nothing, an error,
-/// or a normal response was sent.
+/// On success, the returned [`Served`] reports whether nothing, an error or a
+/// normal response was sent.
 ///
-/// On an exceptional error (such as a problem with the `Io` impl) occurred,
-/// indicating we were unable to receive or send a response at all.
+/// Returns `Err` when the `Io` fails or no response could be produced at all.
 pub fn serve_one_with_dispatcher<B: Backend>(
     backend: &mut B,
     dispatcher: impl for<'a> FnOnce(&mut RequestRaw<'_>, &'a mut [u8]) -> Result<&'a [u8], ServerError>,

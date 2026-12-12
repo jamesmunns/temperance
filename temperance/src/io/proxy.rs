@@ -15,10 +15,15 @@ use crate::{
 #[derive(Debug, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProxyError {
+    /// The request frame is larger than [`ForwardLimits::max_rqst_frame`] for
+    /// its method
     #[error("the request is larger than the routed method allows")]
     RequestTooLarge,
+    /// The link's [`Io`](client::Io) failed while exchanging frames
     #[error("the link to the other server failed")]
     LinkIo,
+    /// The contained [`ClientError`] says the other server's reply doesn't
+    /// match the forwarded request
     #[error("the other server's response doesn't match the forwarded request")]
     BadResponse(#[source] ClientError),
 }
@@ -26,10 +31,10 @@ pub enum ProxyError {
 /// A link to another server, for a `proxy` route of
 /// [`route_interfaces!`](crate::route_interfaces)
 ///
-/// Requests are forwarded with the link's own sequence numbers, so a late reply
-/// to an earlier request is never taken as the reply to a later one, even when
-/// the two came from different clients with the same sequence number. The reply
-/// is sent back with the client's sequence number.
+/// Requests are forwarded with the link's own sequence numbers. That way a late
+/// reply to an earlier request is never taken as the reply to a later one, even
+/// when the two came from different clients with the same sequence
+/// number. The reply is sent back with the client's sequence number.
 #[derive(Debug)]
 pub struct ProxyLink<I: ?Sized> {
     seqno: u16,
@@ -73,11 +78,11 @@ impl<I: ?Sized> ProxyLink<I> {
 /// Frame size limits for forwarding requests to one method
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ForwardLimits {
-    /// The largest request frame, header included, that is forwarded, or `None`
-    /// if unbounded
+    /// The largest request frame to forward including its header, or `None` if
+    /// unbounded
     pub max_rqst_frame: Option<usize>,
-    /// The largest response frame, header included, given to the link as a
-    /// hint, or `None` if unbounded
+    /// The largest response frame including its header, or `None` if unbounded.
+    /// This value is given to the link as a hint.
     pub max_resp_frame: Option<usize>,
 }
 
@@ -100,20 +105,20 @@ impl ForwardLimits {
 /// Forwards a request frame over `link`, giving back the response frame
 /// received into `out`
 ///
-/// The request is sent with the link's next sequence number, written into the
-/// request frame in place and restored afterwards. Replies to earlier requests
-/// are skipped, see [`ProxyLink`]. The reply is checked against the request's
-/// header, and given back with the client's sequence number, so error responses
-/// from the other server are passed on.
+/// The request is sent with the link's next sequence number. That number is
+/// written into the request frame in place and restored afterwards. Replies
+/// to earlier requests are skipped as described for [`ProxyLink`]. The reply is
+/// checked against the request's header and given back with the client's
+/// sequence number. This also passes on error responses from the other server.
 pub fn forward_one<'out, I: client::Io + ?Sized>(
     link: &mut ProxyLink<I>,
     limits: ForwardLimits,
     rqst: &mut RequestRaw<'_>,
     out: &'out mut [u8],
 ) -> Result<&'out [u8], ServerError> {
-    // It's possible that WE (the gateway) had enough space to store this
-    // request, but it the request exceeds the max size of a specific method.
-    // We check this proactively, to avoid forwarding an invalid request.
+    // WE (the gateway) may have had enough space to store this request even
+    // though it exceeds the max size of its method. We check this proactively
+    // to avoid forwarding an invalid request.
     if limits
         .max_rqst_frame
         .is_some_and(|max| rqst.frame().len() > max)
@@ -138,8 +143,7 @@ pub fn forward_one<'out, I: client::Io + ?Sized>(
     rqst.write_frame_seqno(client_seqno);
 
     // The body is relayed as-is and decoded by the client. Checking the header
-    // makes sure the reply is for this request, in this wire version, before
-    // it's relayed.
+    // first makes sure the reply is for this request and in this wire version.
     let (hedr_resp, len) = res.map_err(|e| {
         ServerError::Proxy(match e {
             ClientIoError::Io(_) => ProxyError::LinkIo,

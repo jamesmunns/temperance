@@ -96,8 +96,8 @@ impl other::Server for OtherImpl {
 
 type Reply = Box<dyn FnMut(&[u8], &mut [u8]) -> Result<usize, &'static str>>;
 
-/// A link that answers with `reply`, recording each frame sent, the buffers it
-/// was given, and its response size hints
+/// A link that answers with `reply` and records each frame sent, the buffers it
+/// was given and its response size hints
 ///
 /// Replies are queued behind any frames in `pending`, which stand in for late
 /// replies to earlier requests.

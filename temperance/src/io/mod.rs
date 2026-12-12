@@ -9,11 +9,13 @@ pub mod server;
 /// This is a struct just to give names to the fields and prevent accidentally
 /// swapping the two.
 pub struct StorageView<'a> {
+    /// Where a client writes requests and a server receives them
     pub rqst_buf: &'a mut [u8],
+    /// Where a client receives responses and a server writes them
     pub resp_buf: &'a mut [u8],
 }
 
-/// Space for requests and responses.
+/// Space for requests and responses
 ///
 /// This trait is typically implemented using buffers that were calculated
 /// using the [`autobuffer!`](crate::autobuffer) macro.
@@ -24,7 +26,28 @@ pub struct StorageView<'a> {
 /// Every call to [`Storage::buffers`] must return the same buffers. With
 /// [`VersionSelect::Auto`](crate::io::client::VersionSelect::Auto), a client
 /// reads the first response back from the response buffer with another call.
+///
+/// `autobuffer!` can't size buffers for an interface with unbounded types.
+/// Buffers can then be sized by hand:
+///
+/// ```rust
+/// use temperance::io::{Storage, StorageView};
+///
+/// struct Bufs {
+///     rqst: [u8; 256],
+///     resp: [u8; 256],
+/// }
+///
+/// impl Storage for Bufs {
+///     fn buffers(&mut self) -> StorageView<'_> {
+///         StorageView {
+///             rqst_buf: &mut self.rqst,
+///             resp_buf: &mut self.resp,
+///         }
+///     }
+/// }
+/// ```
 pub trait Storage {
-    // TODO: do we want this to be postcard-core flavors?
+    /// Returns the request and response buffers
     fn buffers(&mut self) -> StorageView<'_>;
 }

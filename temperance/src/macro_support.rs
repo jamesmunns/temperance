@@ -17,7 +17,7 @@ use crate::{
     wire::{HEADER_LEN, Header, Operation},
 };
 
-/// Check whether any duplicates are present in the given list.
+/// Checks whether any duplicates are present in the given list
 ///
 /// Returns `false` if duplicates were found (NOT unique), otherwise returns
 /// `true`.
@@ -54,7 +54,7 @@ pub const fn contains_key(keys: &[Key], key: Key) -> bool {
     false
 }
 
-/// Calculated the largest request body payload in bytes.
+/// Calculates the largest request body payload in bytes
 ///
 /// Returns `None` if one or more request type is unbounded.
 pub const fn rqst_body_max_buf_required(infos: &[MethodInfo]) -> Option<usize> {
@@ -72,7 +72,7 @@ pub const fn rqst_body_max_buf_required(infos: &[MethodInfo]) -> Option<usize> {
     Some(max)
 }
 
-/// Calculated the largest response body payload in bytes.
+/// Calculates the largest response body payload in bytes
 ///
 /// Returns `None` if one or more response type is unbounded.
 pub const fn resp_body_max_buf_required(infos: &[MethodInfo]) -> Option<usize> {
@@ -103,7 +103,8 @@ pub const fn total_len(sets: &[&[MethodInfo]]) -> usize {
     n
 }
 
-/// Flattens an array of array of `MethodInfo`s into a flat array of `MethodInfo`s.
+/// Flattens an array of array of `MethodInfo`s into a flat array of
+/// `MethodInfo`s
 ///
 /// N should be the total length of `sets`, calculated by [`total_len()`].
 pub const fn flatten<const N: usize>(sets: &[&[MethodInfo]]) -> [MethodInfo; N] {
@@ -130,7 +131,7 @@ pub const fn flatten<const N: usize>(sets: &[&[MethodInfo]]) -> [MethodInfo; N] 
     out
 }
 
-/// Create an array of [`Key`]s from an array of [`MethodInfo`]s.
+/// Creates an array of [`Key`]s from an array of [`MethodInfo`]s
 ///
 /// N must equal `infos.len()`.
 pub const fn extract_keys<const N: usize>(infos: &[MethodInfo]) -> [Key; N] {

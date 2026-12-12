@@ -8,7 +8,7 @@ use temperance::{
     io::{Storage, client, server},
 };
 
-/// What a server served, and the frame it sent back, if any
+/// What a server served and the frame it sent back, if any
 pub type Reply = (Served, Option<Vec<u8>>);
 
 /// Server I/O that receives one frame, and keeps the frame sent back
@@ -56,8 +56,8 @@ impl<S: Storage> server::Backend for ServerSide<S> {
     }
 }
 
-/// Serves `frame` with `serve_one` and the buffers `bufs`, giving back what was
-/// served and the frame sent back, if any
+/// Serves `frame` with `serve_one` and the buffers `bufs`. Gives back what was
+/// served and the frame sent back, if any.
 pub fn serve_frame<S: Storage>(
     bufs: S,
     frame: &[u8],
@@ -74,8 +74,8 @@ pub fn serve_frame<S: Storage>(
     (served, side.io.outgoing)
 }
 
-/// A client link that serves each request with `serve`, see [`serve_frame`],
-/// recording what was served
+/// A client link that serves each request with `serve` (see [`serve_frame`])
+/// and records what was served
 pub struct Loopback<F> {
     serve: F,
     pub served: Vec<Served>,
