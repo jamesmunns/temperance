@@ -205,7 +205,7 @@ pub trait Backend {
         M::Request<'rqst>: serde::Serialize,
         M::Response<'resp>: serde::Deserialize<'resp>,
     {
-        let max_resp_frame = const { max_resp_frame::<M>() };
+        let max_resp_frame = const { method_max_resp_frame(&M::INFO) };
         let RawResponse { hedr, body } = exchange(self, method_key::<M>, max_resp_frame, |buf| {
             postcard::to_slice(rqst, buf)
                 .map(|used| used.len())
@@ -304,7 +304,7 @@ where
     K: Fn(WireVersion) -> Option<Key>,
     F: Fn(&mut [u8]) -> Result<usize, ClientError>,
 {
-    let version = match backend.version_select().map(|s| *s) {
+    let version = match backend.version_select().copied() {
         None => WireVersion::CURRENT,
         Some(VersionSelect::Fixed(v)) => v,
         #[cfg(feature = "legacy-keys")]
@@ -318,10 +318,6 @@ where
     let key = key_for(version).ok_or(ClientError::NoKeyForVersion(version))?;
     exchange_once(backend, version, key, max_resp_frame, &write_body)
 }
-
-/// A response header, and the range of the response buffer holding the body
-#[cfg(feature = "legacy-keys")]
-type Found = (Header, core::ops::Range<usize>);
 
 /// [`exchange`] for [`VersionSelect::Auto`]
 #[cfg(feature = "legacy-keys")]
@@ -342,11 +338,16 @@ where
     // The first response is found again after `set_version`, from its body's
     // length: frames are always at the start of the response buffer.
     let first_try = exchange_once(&mut *backend, first, key, max_resp_frame, write_body)
-        .map(|resp| -> Found { (resp.hedr, HEADER_LEN..HEADER_LEN + resp.body.len()) });
+        .map(|resp| (resp.hedr, resp.body.len()));
     match first_try {
-        Ok(found) => {
+        Ok((hedr, body_len)) => {
             set_version(backend, first);
-            response_in(backend, found)
+            let (storage, _) = backend.parts();
+            let resp_buf: &'resp [u8] = storage.buffers().resp_buf;
+            let body = resp_buf
+                .get(HEADER_LEN..HEADER_LEN + body_len)
+                .ok_or(ClientError::ResponseOutsideBuffer)?;
+            Ok(RawResponse { hedr, body })
         }
         Err(ClientIoError::Client(ClientError::ServerVersionMismatch(server))) => {
             let Some(key) = key_for(server) else {
@@ -363,21 +364,6 @@ where
         // Nothing was learned about the server, stay in `Auto`.
         Err(e) => Err(e),
     }
-}
-
-/// The response with header `hedr`, and its body at `body` in the response
-/// buffer
-#[cfg(feature = "legacy-keys")]
-fn response_in<'resp, B: Backend + ?Sized>(
-    backend: &'resp mut B,
-    (hedr, body): Found,
-) -> Result<RawResponse<'resp>, ClientIoError<<B::Io as Io>::Error>> {
-    let (storage, _) = backend.parts();
-    let resp_buf: &'resp [u8] = storage.buffers().resp_buf;
-    let body = resp_buf
-        .get(body)
-        .ok_or(ClientError::ResponseOutsideBuffer)?;
-    Ok(RawResponse { hedr, body })
 }
 
 /// Resolves a [`VersionSelect::Auto`]
@@ -570,11 +556,6 @@ pub(crate) fn read_response_header<'a>(
     }
 
     Ok((hedr_resp, body))
-}
-
-/// Calculates the largest possible response buffer size
-const fn max_resp_frame<M: Method>() -> Option<usize> {
-    method_max_resp_frame(&M::INFO)
 }
 
 /// The largest response frame of a method, header included

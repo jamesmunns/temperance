@@ -108,7 +108,7 @@ pub trait Backend {
 ///   serialized response frame, or the error that occurred while handling it.
 /// * `Continue`: the request was not for any of the server's methods. Contains
 ///   the untouched output buffer, so the request can be offered elsewhere.
-pub type Dispatched<'buf> = ControlFlow<Result<&'buf [u8], ServerError>, &'buf mut [u8]>;
+pub type Dispatched<'out> = ControlFlow<Result<&'out [u8], ServerError>, &'out mut [u8]>;
 
 /// What a call to `serve_one` did.
 ///
@@ -175,18 +175,18 @@ pub fn serve_one_with_dispatcher<B: Backend>(
     backend: &mut B,
     dispatcher: impl for<'a> FnOnce(&mut RequestRaw<'_>, &'a mut [u8]) -> Result<&'a [u8], ServerError>,
 ) -> Result<Served, ServerIoError<<B::Io as Io>::Error>> {
-    let (sto, intfc) = backend.parts();
-    let StorageView { rqst_buf, resp_buf } = sto.buffers();
+    let (storage, io) = backend.parts();
+    let StorageView { rqst_buf, resp_buf } = storage.buffers();
 
     // If we got a fatal wire error, return it with ?
     // If we got no error but no packet, nothing to do
-    let Some(ReceivedFrame { meta, len }) = intfc.recv_one_frame_raw(rqst_buf)? else {
+    let Some(ReceivedFrame { meta, len }) = io.recv_one_frame_raw(rqst_buf)? else {
         return Ok(Served::Idle);
     };
 
     let Some(raw) = rqst_buf.get_mut(..len) else {
         let err = ServerError::RequestOutsideBuffer;
-        send_error(intfc, meta, None, (&err).into(), resp_buf)?;
+        send_error(io, meta, None, (&err).into(), resp_buf)?;
         return Ok(Served::Rejected(err));
     };
 
@@ -197,7 +197,7 @@ pub fn serve_one_with_dispatcher<B: Backend>(
                 HeaderError::UnsupportedVersion(_) => ServerError::RequestVersionMismatch,
                 e => ServerError::RequestHeaderDeserialize(e),
             };
-            send_error(intfc, meta, None, (&err).into(), resp_buf)?;
+            send_error(io, meta, None, (&err).into(), resp_buf)?;
             return Ok(Served::Rejected(err));
         }
     };
@@ -211,11 +211,11 @@ pub fn serve_one_with_dispatcher<B: Backend>(
 
     match res {
         Ok(outgoing) => {
-            intfc.send_one_frame_raw(meta, outgoing)?;
+            io.send_one_frame_raw(meta, outgoing)?;
             Ok(Served::Responded)
         }
         Err(err) => {
-            send_error(intfc, meta, Some(hedr.seqno), (&err).into(), resp_buf)?;
+            send_error(io, meta, Some(hedr.seqno), (&err).into(), resp_buf)?;
             Ok(Served::Rejected(err))
         }
     }

@@ -248,14 +248,14 @@ macro_rules! interface {
                 ///   another interface. This is used by [`compose_interfaces!`].
                 ///
                 /// [`compose_interfaces!`]: crate::compose_interfaces
-                fn try_dispatch_one<'resp>(
+                fn try_dispatch_one<'out>(
                     &mut self,
-                    req_raw: &mut RequestRaw<'_>,
-                    output: &'resp mut [u8],
-                ) -> $crate::io::server::Dispatched<'resp> {
+                    rqst_raw: &mut RequestRaw<'_>,
+                    output: &'out mut [u8],
+                ) -> $crate::io::server::Dispatched<'out> {
                     // This block ensures that there are no key collisions in all methods
                     const _: () = assert!(
-                        $crate::__private::assert_unique(keys::ALL_KEYS),
+                        $crate::__private::all_unique(keys::ALL_KEYS),
                         concat!("key collision in interface `", stringify!($mod_name), "`"),
                     );
                     // no method may alias with the error key.
@@ -274,8 +274,8 @@ macro_rules! interface {
                     // less performant at the time of writing. Using `match` instead
                     // of a list of `ifs` seems to make no code size difference.
                     // The header and body are found once, rather than in each arm.
-                    let hedr = req_raw.hedr();
-                    let body = req_raw.body();
+                    let hedr = rqst_raw.hedr();
+                    let body = rqst_raw.body();
                     let key = u64::from_le_bytes(hedr.key.to_bytes());
                     $(
                         $(#[cfg($mthd_cfg)])?
@@ -302,12 +302,12 @@ macro_rules! interface {
 
                 /// Like [`Server::try_dispatch_one`], but returns `Err(UnknownMethod)` if
                 /// the key didn't match.
-                fn dispatch_one<'resp>(
+                fn dispatch_one<'out>(
                     &mut self,
-                    req_raw: &mut RequestRaw<'_>,
-                    output: &'resp mut [u8],
-                ) -> Result<&'resp [u8], $crate::ServerError> {
-                    match self.try_dispatch_one(req_raw, output) {
+                    rqst_raw: &mut RequestRaw<'_>,
+                    output: &'out mut [u8],
+                ) -> Result<&'out [u8], $crate::ServerError> {
+                    match self.try_dispatch_one(rqst_raw, output) {
                         ::core::ops::ControlFlow::Break(res) => res,
                         ::core::ops::ControlFlow::Continue(_) => Err($crate::ServerError::UnknownMethod),
                     }
@@ -440,20 +440,20 @@ macro_rules! compose_interfaces {
                 ///
                 /// Returns `Continue` with the untouched `output` buffer if the key
                 /// didn't match a method of any of the composed interfaces.
-                fn try_dispatch_one<'buf>(
+                fn try_dispatch_one<'out>(
                     &mut self,
-                    req_raw: &mut $crate::RequestRaw<'_>,
-                    output: &'buf mut [u8],
-                ) -> $crate::io::server::Dispatched<'buf>;
+                    rqst_raw: &mut $crate::RequestRaw<'_>,
+                    output: &'out mut [u8],
+                ) -> $crate::io::server::Dispatched<'out>;
 
                 /// Like [`Server::try_dispatch_one`], but returns `Err(UnknownMethod)` if
                 /// the key didn't match.
-                fn dispatch_one<'buf>(
+                fn dispatch_one<'out>(
                     &mut self,
-                    req_raw: &mut $crate::RequestRaw<'_>,
-                    output: &'buf mut [u8],
-                ) -> Result<&'buf [u8], $crate::ServerError> {
-                    match self.try_dispatch_one(req_raw, output) {
+                    rqst_raw: &mut $crate::RequestRaw<'_>,
+                    output: &'out mut [u8],
+                ) -> Result<&'out [u8], $crate::ServerError> {
+                    match self.try_dispatch_one(rqst_raw, output) {
                         ::core::ops::ControlFlow::Break(res) => res,
                         ::core::ops::ControlFlow::Continue(_) => Err($crate::ServerError::UnknownMethod),
                     }
@@ -517,15 +517,15 @@ macro_rules! compose_interfaces {
             where
                 $(T: $($segment)::+::Server,)*
             {
-                fn try_dispatch_one<'buf>(
+                fn try_dispatch_one<'out>(
                     &mut self,
-                    req_raw: &mut $crate::RequestRaw<'_>,
-                    output: &'buf mut [u8],
-                ) -> $crate::io::server::Dispatched<'buf> {
+                    rqst_raw: &mut $crate::RequestRaw<'_>,
+                    output: &'out mut [u8],
+                ) -> $crate::io::server::Dispatched<'out> {
                     // Check all the merged keys to make sure that none of the composed
                     // methods have a collision
                     const _: () = assert!(
-                        $crate::__private::assert_unique(keys::ALL_KEYS),
+                        $crate::__private::all_unique(keys::ALL_KEYS),
                         concat!("key collision in composite interface `", stringify!($mod_name), "`"),
                     );
                     const _: () = assert!(
@@ -544,7 +544,7 @@ macro_rules! compose_interfaces {
                         // path too, which is NLL problem case #3:
                         // https://rust-lang.github.io/rfcs/2094-nll.html#problem-case-3-conditional-control-flow-across-functions
                         // Revisit this once Polonius lands someday.
-                        let output = match <Self as $($segment)::+::Server>::try_dispatch_one(self, req_raw, output) {
+                        let output = match <Self as $($segment)::+::Server>::try_dispatch_one(self, rqst_raw, output) {
                             ::core::ops::ControlFlow::Break(res) => return ::core::ops::ControlFlow::Break(res),
                             ::core::ops::ControlFlow::Continue(output) => output,
                         };
@@ -716,20 +716,20 @@ macro_rules! route_interfaces {
                 ///
                 /// Returns `Continue` with the untouched `output` buffer if the key didn't
                 /// match a method of any route.
-                fn try_dispatch_one<'buf>(
+                fn try_dispatch_one<'out>(
                     &mut self,
-                    req_raw: &mut $crate::RequestRaw<'_>,
-                    output: &'buf mut [u8],
-                ) -> $crate::io::server::Dispatched<'buf>;
+                    rqst_raw: &mut $crate::RequestRaw<'_>,
+                    output: &'out mut [u8],
+                ) -> $crate::io::server::Dispatched<'out>;
 
                 /// Like [`Server::try_dispatch_one`], but returns `Err(UnknownMethod)` if
                 /// the key didn't match.
-                fn dispatch_one<'buf>(
+                fn dispatch_one<'out>(
                     &mut self,
-                    req_raw: &mut $crate::RequestRaw<'_>,
-                    output: &'buf mut [u8],
-                ) -> Result<&'buf [u8], $crate::ServerError> {
-                    match self.try_dispatch_one(req_raw, output) {
+                    rqst_raw: &mut $crate::RequestRaw<'_>,
+                    output: &'out mut [u8],
+                ) -> Result<&'out [u8], $crate::ServerError> {
+                    match self.try_dispatch_one(rqst_raw, output) {
                         ::core::ops::ControlFlow::Break(res) => res,
                         ::core::ops::ControlFlow::Continue(_) => Err($crate::ServerError::UnknownMethod),
                     }
@@ -753,13 +753,13 @@ macro_rules! route_interfaces {
         }
 
         impl $mod_name::Server for $server {
-            fn try_dispatch_one<'buf>(
+            fn try_dispatch_one<'out>(
                 &mut self,
-                req_raw: &mut $crate::RequestRaw<'_>,
-                output: &'buf mut [u8],
-            ) -> $crate::io::server::Dispatched<'buf> {
+                rqst_raw: &mut $crate::RequestRaw<'_>,
+                output: &'out mut [u8],
+            ) -> $crate::io::server::Dispatched<'out> {
                 const _: () = assert!(
-                    $crate::__private::assert_unique($mod_name::keys::ALL_KEYS),
+                    $crate::__private::all_unique($mod_name::keys::ALL_KEYS),
                     concat!("key collision in routed interface `", stringify!($mod_name), "`"),
                 );
                 const _: () = assert!(
@@ -768,12 +768,12 @@ macro_rules! route_interfaces {
                 );
 
                 // The `@route` arms are a separate expansion, so hygiene keeps
-                // them from naming this function's `self`, `req_raw` and `output`;
+                // them from naming this function's `self`, `rqst_raw` and `output`;
                 // they're passed in. Each route hands `output` back on `Continue`,
                 // as in `compose_interfaces!`.
                 $(
                     let output = match $crate::route_interfaces!(
-                        @route self, req_raw, output, [$($segment)::+] $kind $(($field))?
+                        @route self, rqst_raw, output, [$($segment)::+] $kind $(($field))?
                     ) {
                         ::core::ops::ControlFlow::Break(res) => return ::core::ops::ControlFlow::Break(res),
                         ::core::ops::ControlFlow::Continue(output) => output,
@@ -998,7 +998,7 @@ macro_rules! autobuffer {
 macro_rules! __assert_unique_v1 {
     ($name:ident, $keys:tt) => {
         const _: () = assert!(
-            $crate::__private::assert_unique(&$keys),
+            $crate::__private::all_unique(&$keys),
             concat!("V1 key collision in interface `", stringify!($name), "`"),
         );
         const _: () = assert!(

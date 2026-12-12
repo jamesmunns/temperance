@@ -257,11 +257,11 @@ impl<const METHODS: usize, const NAMES: usize, T: Serialize> Serialize
 {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::Error;
-        let name = |n| name_str(&self.names, n).ok_or_else(|| S::Error::custom("bad name"));
+        let name = name_str(&self.names, self.name).ok_or_else(|| S::Error::custom("bad name"))?;
         let mut s = serializer.serialize_struct("FlatInterface", 5)?;
         s.serialize_field("version", &self.version)?;
         s.serialize_field("wire_version", &self.wire_version.to_u8())?;
-        s.serialize_field("name", name(self.name)?)?;
+        s.serialize_field("name", name)?;
         s.serialize_field(
             "methods",
             &Methods {

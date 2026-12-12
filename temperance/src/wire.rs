@@ -121,7 +121,7 @@ pub struct Header {
 
 impl Header {
     /// Writes the header to the start of `buf`, returning the remaining bytes.
-    pub fn write_to<'a>(&self, buf: &'a mut [u8]) -> Result<&'a mut [u8], HeaderError> {
+    pub fn write_to<'out>(&self, buf: &'out mut [u8]) -> Result<&'out mut [u8], HeaderError> {
         let (out, rest) = buf
             .split_first_chunk_mut::<HEADER_LEN>()
             .ok_or(HeaderError::BufferTooShort)?;
@@ -138,7 +138,11 @@ impl Header {
     /// Fails with [`HeaderError::UnsupportedVersion`] if the header is for a
     /// version other than [`WIRE_VERSION`], before checking anything else.
     pub fn read_from(buf: &[u8]) -> Result<(Self, &[u8]), HeaderError> {
-        Self::read_versioned(buf, |v| v == WireVersion::CURRENT)
+        let &v = buf.first().ok_or(HeaderError::BufferTooShort)?;
+        if v != WIRE_VERSION {
+            return Err(HeaderError::UnsupportedVersion(v));
+        }
+        Self::read_from_any(buf)
     }
 
     /// Like [`Header::read_from`], but accepts any [`WireVersion`].
@@ -146,28 +150,8 @@ impl Header {
     /// Used by clients, which may speak an older version to an older server.
     /// Callers must check the returned `version` themselves.
     pub fn read_from_any(buf: &[u8]) -> Result<(Self, &[u8]), HeaderError> {
-        Self::read_versioned(buf, |_| true)
-    }
-
-    /// Writes `seqno` over the sequence number of the header at the start
-    /// of `frame`, which should be at least [`HEADER_LEN`] bytes long. A
-    /// shorter `frame` is left as-is.
-    pub(crate) fn write_seqno(frame: &mut [u8], seqno: u16) {
-        if let Some(bytes) = frame.get_mut(2..4) {
-            bytes.copy_from_slice(&seqno.to_le_bytes());
-        }
-    }
-
-    /// Decodes the [`HEADER_LEN`]-byte layout, if the version byte is a
-    /// [`WireVersion`] that `accept`s. The version is checked first.
-    fn read_versioned(
-        buf: &[u8],
-        accept: fn(WireVersion) -> bool,
-    ) -> Result<(Self, &[u8]), HeaderError> {
         let &v = buf.first().ok_or(HeaderError::BufferTooShort)?;
-        let version = WireVersion::from_u8(v)
-            .filter(|&version| accept(version))
-            .ok_or(HeaderError::UnsupportedVersion(v))?;
+        let version = WireVersion::from_u8(v).ok_or(HeaderError::UnsupportedVersion(v))?;
         let (h, rest) = buf
             .split_first_chunk::<HEADER_LEN>()
             .ok_or(HeaderError::BufferTooShort)?;
@@ -180,6 +164,15 @@ impl Header {
             key: Key::from_bytes(key),
         };
         Ok((hedr, rest))
+    }
+
+    /// Writes `seqno` over the sequence number of the header at the start
+    /// of `frame`, which should be at least [`HEADER_LEN`] bytes long. A
+    /// shorter `frame` is left as-is.
+    pub(crate) fn write_seqno(frame: &mut [u8], seqno: u16) {
+        if let Some(bytes) = frame.get_mut(2..4) {
+            bytes.copy_from_slice(&seqno.to_le_bytes());
+        }
     }
 }
 
