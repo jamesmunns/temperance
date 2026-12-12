@@ -4,7 +4,7 @@
 
 use postcard_schema::{Schema, key::Key, schema::DataModelType};
 // Builds the table of `flat_interface!`, and names its type
-pub use postcard_schema::{impl_schema_table, schema_table_type};
+pub use postcard_schema_table::{impl_schema_table, schema_table_type};
 
 use crate::{
     Request, RequestRaw,

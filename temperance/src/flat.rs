@@ -20,10 +20,10 @@
 //! [`OwnedInterfaceInfo`] and recomputes each method's key. A [`FlatInterface`]
 //! can be decoded directly with [`FlatInterface::decode()`].
 //!
-//! [`SchemaTable`]: postcard_schema::table::SchemaTable
+//! [`SchemaTable`]: postcard_schema_table::SchemaTable
 //! [`flat_interface!`]: crate::flat_interface
 
-use postcard_schema::table::{SchemaTable, node::NameRef};
+use postcard_schema_table::{ConstWriter, SchemaTable, node::NameRef};
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 
 use crate::interface::InterfaceInfo;
@@ -156,12 +156,9 @@ impl<
 
     /// The length of this interface's postcard encoding
     pub const fn encoded_len(&self) -> usize {
-        let mut out = Out {
-            buf: &mut [],
-            pos: 0,
-        };
-        self.write_head(&mut out);
-        out.pos + self.table.encoded_len()
+        let mut w = ConstWriter::counting();
+        self.write(&mut w);
+        w.pos()
     }
 
     /// This interface's postcard encoding, as an array
@@ -174,81 +171,43 @@ impl<
     /// [`flat_interface!`]: crate::flat_interface
     pub const fn to_bytes<const L: usize>(&self) -> [u8; L] {
         let mut buf = [0; L];
-        let mut out = Out {
-            buf: &mut buf,
-            pos: 0,
-        };
-        self.write_head(&mut out);
-        let pos = out.pos;
-        let (_, rest) = buf.split_at_mut(pos);
-        match self.table.as_table_ref().encode_into(rest) {
-            Some(n) if pos + n == L => buf,
-            _ => panic!("wrong encoded length"),
-        }
+        let mut w = ConstWriter::new(&mut buf);
+        self.write(&mut w);
+        assert!(w.pos() == L, "wrong encoded length");
+        buf
     }
 
-    /// Writes everything but the table
-    const fn write_head(&self, out: &mut Out<'_>) {
-        out.varint(self.version as u64);
-        out.byte(self.wire_version.to_u8());
-        out.name(&self.names, self.name);
-        out.varint(METHODS as u64);
+    /// Writes this interface's postcard encoding
+    const fn write(&self, w: &mut ConstWriter<'_>) {
+        w.u32(self.version);
+        w.push(self.wire_version.to_u8());
+        self.write_name(w, self.name);
+        w.length(METHODS);
         let mut i = 0;
         while i < METHODS {
             let m = &self.methods[i];
-            out.name(&self.names, m.name);
-            out.varint(m.rqst as u64);
-            out.varint(m.resp as u64);
+            self.write_name(w, m.name);
+            w.u32(m.rqst);
+            w.u32(m.resp);
             i += 1;
         }
+        self.table.write_to(w);
+    }
+
+    /// Writes `name`, from `self.names`, as a `str`
+    const fn write_name(&self, w: &mut ConstWriter<'_>, name: NameRef) {
+        let (_, rest) = self.names.split_at(name.offset as usize);
+        let (bytes, _) = rest.split_at(name.len as usize);
+        let Ok(s) = core::str::from_utf8(bytes) else {
+            panic!("name is not UTF-8");
+        };
+        w.str(s);
     }
 }
 
 fn name_str(names: &[u8], name: NameRef) -> Option<&str> {
     let end = (name.offset as usize).checked_add(name.len as usize)?;
     core::str::from_utf8(names.get(name.offset as usize..end)?).ok()
-}
-
-/// Writes bytes into `buf`, and keeps counting past its end
-struct Out<'a> {
-    buf: &'a mut [u8],
-    pos: usize,
-}
-
-impl Out<'_> {
-    const fn byte(&mut self, b: u8) {
-        if self.pos < self.buf.len() {
-            self.buf[self.pos] = b;
-        }
-        self.pos += 1;
-    }
-
-    /// A `varint(u64)`, which is also how postcard writes `u32`s and lengths
-    const fn varint(&mut self, n: u64) {
-        let mut n = n;
-        loop {
-            let b = (n & 0x7F) as u8;
-            n >>= 7;
-            if n == 0 {
-                self.byte(b);
-                return;
-            }
-            self.byte(b | 0x80);
-        }
-    }
-
-    /// A `str`: its length, then its bytes
-    const fn name(&mut self, names: &[u8], name: NameRef) {
-        let (_, rest) = names.split_at(name.offset as usize);
-        let (bytes, _) = rest.split_at(name.len as usize);
-        assert!(core::str::from_utf8(bytes).is_ok(), "name is not UTF-8");
-        self.varint(bytes.len() as u64);
-        let mut i = 0;
-        while i < bytes.len() {
-            self.byte(bytes[i]);
-            i += 1;
-        }
-    }
 }
 
 impl<const METHODS: usize, const NAMES: usize, T: Serialize> Serialize
@@ -310,12 +269,8 @@ impl Serialize for MethodSer<'_> {
 mod decode {
     //! Decoding flat interfaces into owned schemas
 
-    use postcard_schema::{
-        Key, Schema,
-        key::OwnedItem,
-        schema::OwnedDataModelType,
-        table::{OwnedSchemaTable, RawOwnedSchemaTable, TableError, TableLimits},
-    };
+    use postcard_schema::{Key, Schema, key::OwnedItem, schema::OwnedDataModelType};
+    use postcard_schema_table::{OwnedSchemaTable, RawOwnedSchemaTable, TableError, TableLimits};
     use serde::{Deserialize, Serialize};
 
     use super::*;
