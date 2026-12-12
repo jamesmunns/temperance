@@ -57,8 +57,11 @@ pub const HEADER_LEN: usize = 12;
 #[derive(Debug, PartialEq, Clone, Copy)]
 #[non_exhaustive]
 pub enum Operation {
+    /// A request from a client
     Request,
+    /// A response from a server
     Response,
+    /// A [`WireError`] response from a server that couldn't serve a request
     ErrorResponse,
 }
 
@@ -88,10 +91,14 @@ impl Operation {
 #[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum HeaderError {
+    /// The buffer is shorter than [`HEADER_LEN`]
     #[error("the buffer is shorter than `HEADER_LEN`")]
     BufferTooShort,
+    /// The version byte is not a known [`WireVersion`]. [`Header::read_from`]
+    /// also requires [`WireVersion::CURRENT`].
     #[error("the version byte {0} is not a supported wire version")]
     UnsupportedVersion(u8),
+    /// The operation byte is not an [`Operation`]
     #[error("the operation byte {0} is not a known `Operation`")]
     UnknownOperation(u8),
 }
@@ -109,19 +116,25 @@ pub enum HeaderError {
 /// | 2      | 2    | `seqno` u16, LE   |
 /// | 4      | 8    | `key` u64, LE     |
 ///
-/// The `version` is always the first byte, and is checked before anything
-/// else is decoded, as the rest of the layout may differ between versions.
+/// The `version` is always the first byte. It is checked before anything else
+/// is decoded because the rest of the layout may differ between versions.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Header {
+    /// The wire version of the frame
     pub version: WireVersion,
+    /// The kind of frame
     pub op: Operation,
+    /// The sequence number the client chose for the request. The server
+    /// copies it into its response.
     pub seqno: u16,
+    /// The method's key. An error response has the error key of `version`
+    /// instead.
     pub key: Key,
 }
 
 impl Header {
-    /// Writes the header to the start of `buf`, returning the remaining bytes.
-    pub fn write_to<'a>(&self, buf: &'a mut [u8]) -> Result<&'a mut [u8], HeaderError> {
+    /// Writes the header to the start of `buf`, returning the remaining bytes
+    pub fn write_to<'out>(&self, buf: &'out mut [u8]) -> Result<&'out mut [u8], HeaderError> {
         let (out, rest) = buf
             .split_first_chunk_mut::<HEADER_LEN>()
             .ok_or(HeaderError::BufferTooShort)?;
@@ -138,36 +151,20 @@ impl Header {
     /// Fails with [`HeaderError::UnsupportedVersion`] if the header is for a
     /// version other than [`WIRE_VERSION`], before checking anything else.
     pub fn read_from(buf: &[u8]) -> Result<(Self, &[u8]), HeaderError> {
-        Self::read_versioned(buf, |v| v == WireVersion::CURRENT)
+        let &v = buf.first().ok_or(HeaderError::BufferTooShort)?;
+        if v != WIRE_VERSION {
+            return Err(HeaderError::UnsupportedVersion(v));
+        }
+        Self::read_from_any(buf)
     }
 
-    /// Like [`Header::read_from`], but accepts any [`WireVersion`].
+    /// Like [`Header::read_from`], but accepts any [`WireVersion`]
     ///
     /// Used by clients, which may speak an older version to an older server.
     /// Callers must check the returned `version` themselves.
     pub fn read_from_any(buf: &[u8]) -> Result<(Self, &[u8]), HeaderError> {
-        Self::read_versioned(buf, |_| true)
-    }
-
-    /// Writes `seqno` over the sequence number of the header at the start
-    /// of `frame`, which should be at least [`HEADER_LEN`] bytes long. A
-    /// shorter `frame` is left as-is.
-    pub(crate) fn write_seqno(frame: &mut [u8], seqno: u16) {
-        if let Some(bytes) = frame.get_mut(2..4) {
-            bytes.copy_from_slice(&seqno.to_le_bytes());
-        }
-    }
-
-    /// Decodes the [`HEADER_LEN`]-byte layout, if the version byte is a
-    /// [`WireVersion`] that `accept`s. The version is checked first.
-    fn read_versioned(
-        buf: &[u8],
-        accept: fn(WireVersion) -> bool,
-    ) -> Result<(Self, &[u8]), HeaderError> {
         let &v = buf.first().ok_or(HeaderError::BufferTooShort)?;
-        let version = WireVersion::from_u8(v)
-            .filter(|&version| accept(version))
-            .ok_or(HeaderError::UnsupportedVersion(v))?;
+        let version = WireVersion::from_u8(v).ok_or(HeaderError::UnsupportedVersion(v))?;
         let (h, rest) = buf
             .split_first_chunk::<HEADER_LEN>()
             .ok_or(HeaderError::BufferTooShort)?;
@@ -181,22 +178,47 @@ impl Header {
         };
         Ok((hedr, rest))
     }
+
+    /// Writes `seqno` over the sequence number of the header at the start
+    /// of `frame`, which should be at least [`HEADER_LEN`] bytes long. A
+    /// shorter `frame` is left as-is.
+    pub(crate) fn write_seqno(frame: &mut [u8], seqno: u16) {
+        if let Some(bytes) = frame.get_mut(2..4) {
+            bytes.copy_from_slice(&seqno.to_le_bytes());
+        }
+    }
 }
 
+/// The body of an error response: a code for why the server could not serve a
+/// request
+///
+/// The known codes are associated consts. Other codes are displayed as "unknown
+/// error".
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Schema)]
 pub struct WireError(pub u8);
 
 impl WireError {
     // Server errors
+    /// The request header could not be read
     pub const SERVER_BAD_HEADER: Self = Self(10u8);
+    /// The frame was not a request
     pub const SERVER_UNEXPECTED_OPERATION: Self = Self(11u8);
+    /// The request's wire version is not the server's
     pub const SERVER_VERSION_MISMATCH: Self = Self(12u8);
+    /// The server has no method with the request's key
     pub const SERVER_UNKNOWN_METHOD: Self = Self(13u8);
+    /// The request body could not be deserialized or is larger than its method
+    /// allows
     pub const SERVER_BAD_BODY: Self = Self(14u8);
+    /// The server failed to produce a response
     pub const SERVER_RESPOND_FAILED: Self = Self(15u8);
+    /// The link to the server the request was forwarded to failed
     pub const SERVER_PROXY_LINK_FAILED: Self = Self(16u8);
+    /// The server the request was forwarded to sent a reply that doesn't match
+    /// the request
     pub const SERVER_PROXY_BAD_RESPONSE: Self = Self(17u8);
 
+    /// The key of error responses for [`WireVersion::V2`]
     pub const KEY: Key = Key::new(
         &crate::interface::KEY_OPTIONS,
         &[
@@ -210,8 +232,8 @@ impl WireError {
     /// A fixed value: `Key::for_path::<WireError>("error")` of
     /// postcard-schema-ng 0.4, which used the default options.
     ///
-    /// It's a literal, so it doesn't need the `legacy-keys` feature to
-    /// compute, but only `legacy-keys` clients use it.
+    /// It's a literal so it doesn't need the `legacy-keys` feature to compute.
+    /// Only `legacy-keys` clients use it.
     pub const KEY_V1: Key = Key::from_bytes([155, 78, 97, 158, 158, 77, 205, 58]);
 
     /// The key of error responses for the given version

@@ -1,3 +1,5 @@
+//! Items for clients: the client [`Io`] and [`Backend`] traits and errors
+
 use core::fmt::Debug;
 
 use postcard_schema::{Schema, key::Key};
@@ -11,14 +13,15 @@ use crate::{
 
 /// Error with the client
 ///
-/// Can either be an `Io` error with the underlying I/O (while exchanging
-/// frames), or a `Client` error, if the frame contained invalid or
-/// unexpected data.
+/// Either an `Io` error from the underlying I/O while exchanging frames, or a
+/// `Client` error if the frames contained invalid or unexpected data.
 #[derive(Debug, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ClientIoError<E> {
+    /// The exchanged frames contained invalid or unexpected data
     #[error("the frames exchanged were invalid or unexpected")]
     Client(#[from] ClientError),
+    /// The [`Io`] failed
     #[error("the `Io` failed while exchanging frames")]
     Io(#[source] E),
 }
@@ -27,8 +30,10 @@ pub enum ClientIoError<E> {
 #[derive(Debug, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ClientError {
+    /// The request header didn't fit in the request buffer
     #[error("failed to serialize the header of the request")]
     RequestHeaderSerialize(#[source] HeaderError),
+    /// The request body could not be serialized into the request buffer
     #[error("failed to serialize the request")]
     RequestSerialize(#[source] crate::SerError),
     /// Received a response, but unable to deserialize a header from the
@@ -39,24 +44,32 @@ pub enum ClientError {
     /// sender's version: the frame may just be garbage.
     #[error("received a response, but failed to deserialize its header")]
     ResponseHeaderDeserialize(#[source] HeaderError),
+    /// The response body could not be deserialized as the expected type
     #[error("deserialized the response header, but failed to deserialize the response body")]
     ResponseBodyDeserialize(#[source] crate::DeError),
+    /// The response body was deserialized, but extra bytes followed it
     #[error("deserialized the response body, but the frame contained extra bytes after it")]
     ResponseBodyTrailingBytes,
     /// The response has a well-formed header of a known [`WireVersion`] other
     /// than the request's, but is not a version mismatch reply (see
     /// [`ClientError::ServerVersionMismatch`]).
     ///
-    /// Without the `legacy-keys` feature, a client only speaks
-    /// [`WireVersion::CURRENT`], and any reply in another version is this.
+    /// Without the `legacy-keys` feature a client only speaks
+    /// [`WireVersion::CURRENT`], so any reply in another version is this error.
     #[error("the response used wire version {0:?}, but is not a version mismatch reply")]
     ResponseUnexpectedVersion(WireVersion),
+    /// The frame received is neither a response nor an error response
     #[error("the response has an unexpected `Operation`")]
     ResponseBadOperation,
+    /// The frame received has a different sequence number than the request,
+    /// and the reply to the request was not received after it
     #[error("the response has an unexpected sequence number")]
     ResponseBadSeqno,
+    /// The response's key is not the request's key or, for an error response,
+    /// not the error key of its wire version
     #[error("the response has an unexpected `Key`")]
     ResponseKeyMismatch,
+    /// The server replied with an error response
     #[error("the server could not serve the request, and replied with {0}")]
     Server(WireError),
     /// The server rejected the request's [`WireVersion`], and replied with the
@@ -92,17 +105,17 @@ pub enum VersionSelect {
     Fixed(WireVersion),
     /// The server's version isn't known yet. The next request is sent with
     /// [`WireVersion::CURRENT`]. If the server replies that it speaks a
-    /// different version that the client has keys for (with the
-    /// `legacy-keys` feature, [`WireVersion::V1`]), the request is sent again
-    /// with that version. The `VersionSelect` is then replaced with
-    /// [`VersionSelect::Fixed`] once a response shows which version the
-    /// server speaks.
+    /// different version that the client has keys for, the request is sent
+    /// again with that version. The client only has keys for
+    /// [`WireVersion::V1`] with the `legacy-keys` feature. The `VersionSelect`
+    /// is then replaced with [`VersionSelect::Fixed`] once a response shows
+    /// which version the server speaks.
     ///
     /// Only a confirmed version mismatch reply triggers this.
     ///
-    /// Without the `legacy-keys` feature the client has no other keys, so
-    /// `Auto` sends every request with [`WireVersion::CURRENT`], like
-    /// `Fixed(WireVersion::CURRENT)`.
+    /// Without the `legacy-keys` feature the client has no other keys. `Auto`
+    /// then sends all requests with [`WireVersion::CURRENT`] like
+    /// `Fixed(WireVersion::CURRENT)` does.
     ///
     /// Sending the request again is safe, as servers reject a request with the
     /// wrong version before dispatching it.
@@ -113,18 +126,54 @@ pub enum VersionSelect {
 ///
 /// This interface is responsible for sending a request frame to the
 /// destination, and receiving a response frame.
+///
+/// For example, an `Io` over a UDP socket that is connected to the server.
+/// [`temperance-udp`](https://docs.rs/temperance-udp) provides this one
+/// ready-made.
+///
+/// ```rust
+/// use std::net::UdpSocket;
+/// use temperance::io::client::Io;
+///
+/// struct Udp(UdpSocket);
+///
+/// impl Io for Udp {
+///     type Error = std::io::Error;
+///
+///     fn send_then_receive_raw_frames(
+///         &mut self,
+///         outgoing: &[u8],
+///         incoming: &mut [u8],
+///         _max_resp_frame: Option<usize>,
+///     ) -> Result<usize, Self::Error> {
+///         self.0.send(outgoing)?;
+///         self.0.recv(incoming)
+///     }
+///
+///     // A late reply can still arrive on a UDP socket, so this receives the
+///     // next frame instead of returning `Ok(None)`.
+///     fn receive_raw_frame(
+///         &mut self,
+///         incoming: &mut [u8],
+///         _max_resp_frame: Option<usize>,
+///     ) -> Result<Option<usize>, Self::Error> {
+///         self.0.recv(incoming).map(Some)
+///     }
+/// }
+/// ```
 pub trait Io {
+    /// The I/O specific error type
     type Error: Debug;
 
-    /// Send a raw frame, then receive a raw frame.
+    /// Sends a raw frame, then receives a raw frame
     ///
     /// This uses the provided buffers: `outgoing` to be sent to the
     /// destination, and `incoming` for the received frame.
     ///
     /// `outgoing` contains a fully serialized header and body of the request.
     ///
-    /// The received frame, header and body, must be written to the start of
-    /// `incoming`. On success, its length is returned.
+    /// The received frame (header and body) must be written to the start of
+    /// `incoming`. Its length is returned on success.
     ///
     /// `max_resp_frame` is the largest response frame the request can get, or
     /// `None` if unbounded. This can be used to cap the buffer provided to
@@ -136,18 +185,19 @@ pub trait Io {
         max_resp_frame: Option<usize>,
     ) -> Result<usize, Self::Error>;
 
-    /// Receive another frame, after the one received by
+    /// Receives another frame, after the one received by
     /// [`send_then_receive_raw_frames`](Io::send_then_receive_raw_frames)
-    /// turned out to be a reply to an earlier request.
+    /// turned out to be a reply to an earlier request
     ///
-    /// Transports that can be left holding a late reply, like UDP after a
-    /// timeout, receive the next frame here, so that the late reply is skipped.
-    /// As for [`send_then_receive_raw_frames`](Io::send_then_receive_raw_frames),
-    /// the frame is written to the start of `incoming`, and its length returned.
+    /// Transports that can be left holding a late reply receive the next frame
+    /// here so that the late reply is skipped. UDP after a timeout is one
+    /// example. As for
+    /// [`send_then_receive_raw_frames`](Io::send_then_receive_raw_frames), the
+    /// frame is written to the start of `incoming` and its length returned.
     ///
-    /// Transports where a reply can't arrive after its exchange gave up,
-    /// like a blocking IPC call, return `Ok(None)`: no other frame can be
-    /// received, and the exchange fails with [`ClientError::ResponseBadSeqno`].
+    /// Transports where a reply can't arrive after its exchange gave up return
+    /// `Ok(None)`. A blocking IPC call is one example. No other frame can be
+    /// received, so the exchange fails with [`ClientError::ResponseBadSeqno`].
     /// Returning `Ok(None)` from a transport that can hold late replies leaves
     /// each later reply one request behind.
     fn receive_raw_frame(
@@ -160,18 +210,74 @@ pub trait Io {
 // TODO: "Backend" isn't a very meaningful name. Come up with a name that better
 // gets across that this contains room for ser/de as well as the I/O portion of
 // the work.
+/// The [`Storage`], [`Io`] and sequence numbers a client needs to make requests
+///
+/// An [`interface!`](crate::interface!)'s `Client` trait is implemented for all
+/// `Backend`s.
+///
+/// For example, a client with buffers from [`autobuffer!`](crate::autobuffer)
+/// and the UDP [`Io`] shown there:
+///
+/// ```rust
+/// use temperance::io::client::Backend;
+/// use temperance::{autobuffer, interface};
+/// # use temperance::io::client::Io;
+/// # struct Udp(std::net::UdpSocket);
+/// # impl Io for Udp {
+/// #     type Error = std::io::Error;
+/// #     fn send_then_receive_raw_frames(&mut self, o: &[u8], i: &mut [u8], _: Option<usize>)
+/// #         -> std::io::Result<usize> { self.0.send(o)?; self.0.recv(i) }
+/// #     fn receive_raw_frame(&mut self, i: &mut [u8], _: Option<usize>)
+/// #         -> std::io::Result<Option<usize>> { self.0.recv(i).map(Some) }
+/// # }
+///
+/// interface! {
+///     mod example {
+///         fn echo(u32) -> u32;
+///     }
+/// }
+///
+/// autobuffer!(ExampleBufs, example);
+///
+/// struct MyClient {
+///     seqno: u16,
+///     bufs: ExampleBufs,
+///     io: Udp,
+/// }
+///
+/// impl Backend for MyClient {
+///     type Storage = ExampleBufs;
+///     type Io = Udp;
+///
+///     fn next_sequence_number(&mut self) -> u16 {
+///         self.seqno = self.seqno.wrapping_add(1);
+///         self.seqno
+///     }
+///
+///     fn parts(&mut self) -> (&mut ExampleBufs, &mut Udp) {
+///         (&mut self.bufs, &mut self.io)
+///     }
+/// }
+///
+/// fn call(client: &mut MyClient) {
+///     use example::Client as _;
+///     let resp = client.echo(&42).unwrap();
+///     assert_eq!(resp.body, 42);
+/// }
+/// # fn main() {}
+/// ```
 pub trait Backend {
-    /// The [`Storage`] implementation used by this [`Backend`].
+    /// The [`Storage`] implementation used by this [`Backend`]
     type Storage: Storage;
-    /// The [`Io`] implementation used by this [`Backend`].
+    /// The [`Io`] implementation used by this [`Backend`]
     type Io: Io;
 
-    /// Obtain the next sequence number to be used for outgoing requests.
+    /// Returns the next sequence number to be used for outgoing requests
     ///
     /// Typically a wrapping counter, though not required.
     fn next_sequence_number(&mut self) -> u16;
 
-    /// Obtain the [`Storage`] and [`Io`] components of this backend.
+    /// Returns the [`Storage`] and [`Io`] components of this backend
     ///
     /// Provided as a single method to avoid borrowing issues of borrowing
     /// `self` twice.
@@ -183,10 +289,10 @@ pub trait Backend {
         None
     }
 
-    /// Send a request and then attempt to receive a response for the given
-    /// [`Method`] type `M`, which bundles the request type as `M::Request`,
-    /// the response type as `M::Response`, and the hash of the two schemas
-    /// and path as the associated const `M::KEY`.
+    /// Sends a request and then attempts to receive a response for the given
+    /// [`Method`] type `M`, which bundles the request type as `M::Request`, the
+    /// response type as `M::Response`, and the hash of the two schemas and path
+    /// as the associated const `M::KEY`.
     ///
     /// This method prepares a header, then serializes an outgoing frame
     /// including the serialized header and body into the buffer provided by
@@ -195,8 +301,8 @@ pub trait Backend {
     /// We then send that raw frame and attempt to receive a reply using the
     /// [`Io`] implementation.
     ///
-    /// Finally, we attempt to deserialize that raw frame into a header and
-    /// body, and return the result to the caller.
+    /// Finally, we attempt to deserialize that raw frame into a header and body
+    /// and return the result to the caller.
     fn send_then_receive_typed_frames<'rqst, 'resp, M: Method>(
         &'resp mut self,
         rqst: &M::Request<'rqst>,
@@ -205,7 +311,7 @@ pub trait Backend {
         M::Request<'rqst>: serde::Serialize,
         M::Response<'resp>: serde::Deserialize<'resp>,
     {
-        let max_resp_frame = const { max_resp_frame::<M>() };
+        let max_resp_frame = const { method_max_resp_frame(&M::INFO) };
         let RawResponse { hedr, body } = exchange(self, method_key::<M>, max_resp_frame, |buf| {
             postcard::to_slice(rqst, buf)
                 .map(|used| used.len())
@@ -215,8 +321,8 @@ pub trait Backend {
         Ok(Response { hedr, body })
     }
 
-    /// Like [`Backend::send_then_receive_typed_frames`], but with an already
-    /// serialized request body, and returning the response body without
+    /// Like [`Backend::send_then_receive_typed_frames`], but takes an already
+    /// serialized request body and returns the response body without
     /// deserializing it.
     ///
     /// This is useful for clients that don't know the types of the interface
@@ -243,8 +349,8 @@ pub trait Backend {
     /// the keys of a [`FlatInterface`] are for its `wire_version`. The
     /// [`Backend::version_select`] is not used or updated.
     ///
-    /// Without the `legacy-keys` feature, only [`WireVersion::CURRENT`] is
-    /// spoken, and other versions fail with [`ClientError::NoKeyForVersion`].
+    /// Without the `legacy-keys` feature only [`WireVersion::CURRENT`] is
+    /// spoken. Other versions fail with [`ClientError::NoKeyForVersion`].
     ///
     /// [`FlatInterface`]: crate::flat::FlatInterface
     fn send_then_receive_raw_versioned<'resp>(
@@ -281,7 +387,9 @@ fn method_key<M: Method>(version: WireVersion) -> Option<Key> {
 /// A response with a body that has not been deserialized
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RawResponse<'resp> {
+    /// The response's header
     pub hedr: Header,
+    /// The serialized response body
     pub body: &'resp [u8],
 }
 
@@ -291,8 +399,9 @@ pub struct RawResponse<'resp> {
 /// `key_for` gives the request's key for a version, or `None` if there is no
 /// key for that version.
 ///
-/// `write_body` writes the request body to the given buffer, returning the
-/// number of bytes used. It may be called twice, see [`VersionSelect::Auto`].
+/// `write_body` writes the request body to the given buffer and returns the
+/// number of bytes used. It may be called twice as described for
+/// [`VersionSelect::Auto`].
 fn exchange<'resp, B, K, F>(
     backend: &'resp mut B,
     key_for: K,
@@ -304,7 +413,7 @@ where
     K: Fn(WireVersion) -> Option<Key>,
     F: Fn(&mut [u8]) -> Result<usize, ClientError>,
 {
-    let version = match backend.version_select().map(|s| *s) {
+    let version = match backend.version_select().copied() {
         None => WireVersion::CURRENT,
         Some(VersionSelect::Fixed(v)) => v,
         #[cfg(feature = "legacy-keys")]
@@ -318,10 +427,6 @@ where
     let key = key_for(version).ok_or(ClientError::NoKeyForVersion(version))?;
     exchange_once(backend, version, key, max_resp_frame, &write_body)
 }
-
-/// A response header, and the range of the response buffer holding the body
-#[cfg(feature = "legacy-keys")]
-type Found = (Header, core::ops::Range<usize>);
 
 /// [`exchange`] for [`VersionSelect::Auto`]
 #[cfg(feature = "legacy-keys")]
@@ -342,11 +447,16 @@ where
     // The first response is found again after `set_version`, from its body's
     // length: frames are always at the start of the response buffer.
     let first_try = exchange_once(&mut *backend, first, key, max_resp_frame, write_body)
-        .map(|resp| -> Found { (resp.hedr, HEADER_LEN..HEADER_LEN + resp.body.len()) });
+        .map(|resp| (resp.hedr, resp.body.len()));
     match first_try {
-        Ok(found) => {
+        Ok((hedr, body_len)) => {
             set_version(backend, first);
-            response_in(backend, found)
+            let (storage, _) = backend.parts();
+            let resp_buf: &'resp [u8] = storage.buffers().resp_buf;
+            let body = resp_buf
+                .get(HEADER_LEN..HEADER_LEN + body_len)
+                .ok_or(ClientError::ResponseOutsideBuffer)?;
+            Ok(RawResponse { hedr, body })
         }
         Err(ClientIoError::Client(ClientError::ServerVersionMismatch(server))) => {
             let Some(key) = key_for(server) else {
@@ -365,21 +475,6 @@ where
     }
 }
 
-/// The response with header `hedr`, and its body at `body` in the response
-/// buffer
-#[cfg(feature = "legacy-keys")]
-fn response_in<'resp, B: Backend + ?Sized>(
-    backend: &'resp mut B,
-    (hedr, body): Found,
-) -> Result<RawResponse<'resp>, ClientIoError<<B::Io as Io>::Error>> {
-    let (storage, _) = backend.parts();
-    let resp_buf: &'resp [u8] = storage.buffers().resp_buf;
-    let body = resp_buf
-        .get(body)
-        .ok_or(ClientError::ResponseOutsideBuffer)?;
-    Ok(RawResponse { hedr, body })
-}
-
 /// Resolves a [`VersionSelect::Auto`]
 #[cfg(feature = "legacy-keys")]
 fn set_version<B: Backend + ?Sized>(backend: &mut B, version: WireVersion) {
@@ -388,9 +483,9 @@ fn set_version<B: Backend + ?Sized>(backend: &mut B, version: WireVersion) {
     }
 }
 
-/// Sends a request, and receives and checks the response header.
+/// Sends a request, and receives and checks the response header
 ///
-/// `write_body` writes the request body to the given buffer, returning the
+/// `write_body` writes the request body to the given buffer and returns the
 /// number of bytes used.
 ///
 /// Sent with `version` and `key`, ignoring the [`VersionSelect`].
@@ -427,9 +522,9 @@ where
 /// Writes the request header in front of a body of `body_len` bytes, sends the
 /// frame, and checks the response header.
 ///
-/// This is generic only over the [`Io`], not the [`Backend`], method, or
-/// [`Storage`], so one copy is shared by every method (and interface) of a
-/// client using the same `Io` type.
+/// This is generic only over the [`Io`] and not over the [`Backend`], method or
+/// [`Storage`]. One copy is shared by all methods and interfaces of a client
+/// using the same `Io` type.
 fn exchange_frame<'resp, I>(
     io: &mut I,
     hedr_rqst: &Header,
@@ -471,13 +566,13 @@ where
 // TODO: 8 is a guess
 const MAX_STALE_REPLIES: usize = 8;
 
-/// Sends `outgoing`, then receives frames until one is the reply to
-/// `hedr_rqst`, giving back its header and length. The reply is at the start
-/// of `incoming`.
+/// Sends `outgoing` then receives frames until one is the reply to `hedr_rqst`.
+/// Gives back the reply's header and length. The reply is at the start of
+/// `incoming`.
 ///
-/// Replies to earlier requests (with another sequence number) are
-/// skipped, up to [`MAX_STALE_REPLIES`] of them, if the `Io` can receive
-/// another frame. Each frame is checked with [`read_response_header`].
+/// If the `Io` can receive another frame, up to [`MAX_STALE_REPLIES`] replies
+/// to earlier requests (with another sequence number) are skipped. Each frame
+/// is checked with [`read_response_header`].
 pub(crate) fn send_then_receive_reply<I: Io + ?Sized>(
     io: &mut I,
     hedr_rqst: &Header,
@@ -506,9 +601,9 @@ pub(crate) fn send_then_receive_reply<I: Io + ?Sized>(
     }
 }
 
-/// Checks a response frame's header against the request's header, including its
-/// version, giving back the header and body. An error response with the right
-/// key for the request's version is returned as `Ok`, for the caller to decode.
+/// Checks a response frame's header and version against the request's header
+/// and gives back the header and body. An error response with the right key for
+/// the request's version is returned as `Ok` for the caller to decode.
 pub(crate) fn read_response_header<'a>(
     hedr_rqst: &Header,
     frame: &'a [u8],
@@ -519,8 +614,8 @@ pub(crate) fn read_response_header<'a>(
     // Check that response header matches all the qualities that we
     // expect...
 
-    // Without `legacy-keys`, a client only speaks `WireVersion::CURRENT`,
-    // so a reply in any other version is unexpected.
+    // Without `legacy-keys` a client only speaks `WireVersion::CURRENT`, so a
+    // reply in any other version is unexpected.
     #[cfg(not(feature = "legacy-keys"))]
     let version = WireVersion::CURRENT;
     #[cfg(not(feature = "legacy-keys"))]
@@ -547,9 +642,9 @@ pub(crate) fn read_response_header<'a>(
         });
     }
 
-    // The server replies with an error if it couldn't serve our request.
-    // If it couldn't decode our header at all, it doesn't know our
-    // sequence number, and uses `0` instead.
+    // The server replies with an error if it couldn't serve our request. If it
+    // couldn't decode our header at all, it doesn't know our sequence number
+    // and uses `0` instead.
     if hedr_resp.op == Operation::ErrorResponse {
         if hedr_resp.seqno != hedr_rqst.seqno && hedr_resp.seqno != 0 {
             return Err(ClientError::ResponseBadSeqno);
@@ -570,11 +665,6 @@ pub(crate) fn read_response_header<'a>(
     }
 
     Ok((hedr_resp, body))
-}
-
-/// Calculates the largest possible response buffer size
-const fn max_resp_frame<M: Method>() -> Option<usize> {
-    method_max_resp_frame(&M::INFO)
 }
 
 /// The largest response frame of a method, header included

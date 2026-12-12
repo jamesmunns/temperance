@@ -5,20 +5,19 @@
 //! refers to in `.rodata`, even if the `static` is in a non-loaded (debug only)
 //! linker section.
 //!
-//! A [`FlatInterface`] has the same information with no references. Instead, it
-//! contains a de-duplicated list of the method names, and a postcard-schema
-//! [`SchemaTable`] holding request and response types.
+//! A [`FlatInterface`] has the same information with no references. Instead it
+//! contains a de-duplicated list of the method names and a postcard-schema
+//! [`SchemaTable`] holding the request and response types.
 //!
 //! Each method refers to its types by index into the table's nodes. Keys and
 //! maximum sizes are not stored, as both can be derived from the schemas.
 //!
-//! Build one with [`flat_interface!`]. The same macro can also build the
-//! "flat bytes", the postcard encoding of the [`FlatInterface`], as a byte
-//! array.
+//! Build one with [`flat_interface!`]. The same macro can also build the "flat
+//! bytes": the postcard encoding of the [`FlatInterface`] as a byte array.
 //!
 //! With the `std` feature, [`OwnedFlatInterface`] is the deserializable form of
-//! the flat bytes, and [`OwnedFlatInterface::decode()`] turns it into an
-//! [`OwnedInterfaceInfo`], recomputing each method's key. A [`FlatInterface`]
+//! the flat bytes. [`OwnedFlatInterface::decode()`] turns it into an
+//! [`OwnedInterfaceInfo`] and recomputes each method's key. A [`FlatInterface`]
 //! can be decoded directly with [`FlatInterface::decode()`].
 //!
 //! [`SchemaTable`]: postcard_schema::table::SchemaTable
@@ -103,13 +102,13 @@ impl<
     const NAME_BYTES: usize,
 > FlatInterface<METHODS, NAMES, SchemaTable<ROOTS, NODES, CHILDREN, VARIANTS, FIELDS, NAME_BYTES>>
 {
-    /// Builds an interface from its info and the table of its schemas.
+    /// Builds an interface from its info and the table of its schemas
     ///
-    /// `table` must be built from [`flat_schemas()`], which is
-    /// `[req0, resp0, req1, resp1, ..]`, and `inputs` is the node index of each
-    /// of those schemas. Fails (at compile time, in const context) if the const
-    /// parameters or the length of `inputs` don't match. Use
-    /// [`flat_interface!`] rather than calling this directly.
+    /// `table` must be built from [`flat_schemas()`], which is `[req0, resp0,
+    /// req1, resp1, ..]`. `inputs` holds the node index of each of those
+    /// schemas. Fails at compile time in const context if the const parameters
+    /// or the length of `inputs` don't match. Use [`flat_interface!`] rather
+    /// than calling this directly.
     ///
     /// [`flat_schemas()`]: crate::__private::flat_schemas
     /// [`flat_interface!`]: crate::flat_interface
@@ -257,11 +256,11 @@ impl<const METHODS: usize, const NAMES: usize, T: Serialize> Serialize
 {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::Error;
-        let name = |n| name_str(&self.names, n).ok_or_else(|| S::Error::custom("bad name"));
+        let name = name_str(&self.names, self.name).ok_or_else(|| S::Error::custom("bad name"))?;
         let mut s = serializer.serialize_struct("FlatInterface", 5)?;
         s.serialize_field("version", &self.version)?;
         s.serialize_field("wire_version", &self.wire_version.to_u8())?;
-        s.serialize_field("name", name(self.name)?)?;
+        s.serialize_field("name", name)?;
         s.serialize_field(
             "methods",
             &Methods {
@@ -329,7 +328,7 @@ mod decode {
         /// The [`FLAT_VERSION`] is not supported
         #[error("unsupported flat interface version {0}")]
         UnsupportedVersion(u32),
-        /// The wire version, which says how keys are computed, is not supported
+        /// The wire version is not one we can compute keys for
         #[error("unsupported wire version {0}")]
         UnsupportedWireVersion(u8),
         /// A method's type index is past the end of the table's nodes
@@ -349,19 +348,29 @@ mod decode {
     /// An owned version of [`MethodInfo`](crate::interface::MethodInfo)
     #[derive(Debug, Clone, PartialEq)]
     pub struct OwnedMethodInfo {
+        /// The method's name
         pub name: String,
+        /// The method's key, recomputed from its name and schemas
         pub key: Key,
-        pub req_schema: OwnedDataModelType,
+        /// The schema of the request body
+        pub rqst_schema: OwnedDataModelType,
+        /// The schema of the response body
         pub resp_schema: OwnedDataModelType,
     }
 
     /// An owned version of [`InterfaceInfo`], plus the interface name
     #[derive(Debug, Clone, PartialEq)]
     pub struct OwnedInterfaceInfo {
+        /// The interface's name
         pub name: String,
+        /// The [`WireVersion`] that the method keys are for
         pub wire_version: WireVersion,
+        /// The largest request body, or `None` if one is unbounded
         pub max_request_size: Option<usize>,
+        /// The largest response body or `None` if any are unbounded. It is at
+        /// least the size of a [`WireError`].
         pub max_response_size: Option<usize>,
+        /// The methods, in interface order
         pub methods: Vec<OwnedMethodInfo>,
     }
 
@@ -379,8 +388,29 @@ mod decode {
     /// An owned [`FlatInterface`], such as one received as flat bytes
     ///
     /// This has the same encoding as [`FlatInterface`], so flat bytes can be
-    /// read with `postcard::from_bytes`. That validates the table, but not the
-    /// versions or the indices, which [`OwnedFlatInterface::decode()`] checks.
+    /// read with `postcard::from_bytes`. That validates the table but not the
+    /// versions or the indices. [`OwnedFlatInterface::decode()`] checks those.
+    ///
+    /// ```rust
+    /// use temperance::flat::OwnedFlatInterface;
+    /// use temperance::{flat_interface, interface};
+    ///
+    /// interface! {
+    ///     mod example {
+    ///         fn echo(u32) -> u32;
+    ///     }
+    /// }
+    ///
+    /// flat_interface! {
+    ///     static EXAMPLE_BYTES: [u8; _] = bytes(example);
+    /// }
+    ///
+    /// // Flat bytes are usually read out of the debug info of an elf.
+    /// let flat: OwnedFlatInterface = postcard::from_bytes(&EXAMPLE_BYTES).unwrap();
+    /// let info = flat.decode().unwrap();
+    /// assert_eq!(info.name, "example");
+    /// assert_eq!(info.methods[0].name, "example/echo");
+    /// ```
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Schema)]
     pub struct OwnedFlatInterface {
         /// Should be [`FLAT_VERSION`]
@@ -519,20 +549,20 @@ mod decode {
 
             let mut methods = Vec::with_capacity(self.methods.len());
             for m in &self.methods {
-                let req = ty(m.rqst)?;
+                let rqst = ty(m.rqst)?;
                 let resp = ty(m.resp)?;
                 let key = Key::new_owned(
                     &crate::interface::KEY_OPTIONS,
                     &[
                         OwnedItem::String(&m.name),
-                        OwnedItem::Schema(req),
+                        OwnedItem::Schema(rqst),
                         OwnedItem::Schema(resp),
                     ],
                 );
                 methods.push(OwnedMethodInfo {
                     name: m.name.clone(),
                     key,
-                    req_schema: req.clone(),
+                    rqst_schema: rqst.clone(),
                     resp_schema: resp.clone(),
                 });
             }
@@ -540,7 +570,7 @@ mod decode {
             Ok(OwnedInterfaceInfo {
                 name: self.name.clone(),
                 wire_version,
-                max_request_size: max_body(methods.iter().map(|m| &m.req_schema), 0),
+                max_request_size: max_body(methods.iter().map(|m| &m.rqst_schema), 0),
                 // A response may be a `WireError` instead.
                 max_response_size: max_body(
                     methods.iter().map(|m| &m.resp_schema),
@@ -551,8 +581,8 @@ mod decode {
         }
     }
 
-    /// The largest body, as `INTERFACE_INFO` calculates it: at least
-    /// `at_least`, and `None` if any type is unbounded
+    /// The largest body as calculated by `INTERFACE_INFO`: at least `at_least`
+    /// and `None` if any type is unbounded
     fn max_body<'a>(
         tys: impl Iterator<Item = &'a OwnedDataModelType>,
         at_least: usize,

@@ -17,11 +17,11 @@ use crate::{
     wire::{HEADER_LEN, Header, Operation},
 };
 
-/// Check whether any duplicates are present in the given list.
+/// Checks whether any duplicates are present in the given list
 ///
 /// Returns `false` if duplicates were found (NOT unique), otherwise returns
 /// `true`.
-pub const fn assert_unique(keys: &[Key]) -> bool {
+pub const fn all_unique(keys: &[Key]) -> bool {
     let mut i = 0;
     while i < keys.len() {
         let mut j = i + 1;
@@ -54,72 +54,68 @@ pub const fn contains_key(keys: &[Key], key: Key) -> bool {
     false
 }
 
-/// The largest request body of `infos`, or the largest response body if
-/// `response`, or `None` if one of them is unbounded
-const fn max_body(infos: &[MethodInfo], response: bool) -> Option<usize> {
+/// Calculates the largest request body payload in bytes
+///
+/// Returns `None` if one or more request type is unbounded.
+pub const fn rqst_body_max_buf_required(infos: &[MethodInfo]) -> Option<usize> {
     let mut max = 0;
-    let mut idx = 0;
-    while idx < infos.len() {
-        let schema = if response {
-            infos[idx].resp_schema
-        } else {
-            infos[idx].req_schema
-        };
-        let Some(m) = schema.max_size() else {
+    let mut i = 0;
+    while i < infos.len() {
+        let Some(m) = infos[i].rqst_schema.max_size() else {
             return None;
         };
         if m > max {
             max = m;
         }
-        idx += 1;
+        i += 1;
     }
     Some(max)
 }
 
-/// Calculated the largest request body payload in bytes.
-///
-/// Returns `None` if one or more request type is unbounded.
-pub const fn rqst_body_max_buf_required(infos: &[MethodInfo]) -> Option<usize> {
-    max_body(infos, false)
-}
-
-/// Calculated the largest response body payload in bytes.
+/// Calculates the largest response body payload in bytes
 ///
 /// Returns `None` if one or more response type is unbounded.
 pub const fn resp_body_max_buf_required(infos: &[MethodInfo]) -> Option<usize> {
     // Ensure that buffers have AT LEAST enough for the WireError type
-    let err = crate::wire::WireError::SCHEMA.max_size().unwrap();
-    match max_body(infos, true) {
-        Some(m) if m > err => Some(m),
-        Some(_) => Some(err),
-        None => None,
+    let mut max = crate::wire::WireError::SCHEMA.max_size().unwrap();
+    let mut i = 0;
+    while i < infos.len() {
+        let Some(m) = infos[i].resp_schema.max_size() else {
+            return None;
+        };
+        if m > max {
+            max = m;
+        }
+        i += 1;
     }
+    Some(max)
 }
 
 /// Calculates the total number of `MethodInfo`s in an array of array of
 /// `MethodInfo`s.
 pub const fn total_len(sets: &[&[MethodInfo]]) -> usize {
+    let mut n = 0;
     let mut i = 0;
-    let mut ct = 0;
     while i < sets.len() {
-        ct += sets[i].len();
+        n += sets[i].len();
         i += 1;
     }
-    ct
+    n
 }
 
-/// Flattens an array of array of `MethodInfo`s into a flat array of `MethodInfo`s.
+/// Flattens an array of array of `MethodInfo`s into a flat array of
+/// `MethodInfo`s
 ///
 /// N should be the total length of `sets`, calculated by [`total_len()`].
 pub const fn flatten<const N: usize>(sets: &[&[MethodInfo]]) -> [MethodInfo; N] {
-    pub const ONE: MethodInfo = MethodInfo {
+    const PLACEHOLDER: MethodInfo = MethodInfo {
         name: "",
         key: Key::from_bytes([0; 8]),
-        req_schema: &DataModelType::Unit,
+        rqst_schema: &DataModelType::Unit,
         resp_schema: &DataModelType::Unit,
     };
 
-    let mut out = [ONE; N];
+    let mut out = [PLACEHOLDER; N];
     let mut i = 0;
     let mut n = 0;
     while i < sets.len() {
@@ -135,16 +131,16 @@ pub const fn flatten<const N: usize>(sets: &[&[MethodInfo]]) -> [MethodInfo; N] 
     out
 }
 
-/// Create an array of [`Key`]s from an array of [`MethodInfo`]s.
+/// Creates an array of [`Key`]s from an array of [`MethodInfo`]s
 ///
 /// N must equal `infos.len()`.
 pub const fn extract_keys<const N: usize>(infos: &[MethodInfo]) -> [Key; N] {
     assert!(N == infos.len());
-    let mut buf = [Key::from_bytes([0u8; 8]); N];
-    let mut idx = 0;
-    while idx < N {
-        buf[idx] = infos[idx].key;
-        idx += 1;
+    let mut buf = [Key::from_bytes([0; 8]); N];
+    let mut i = 0;
+    while i < N {
+        buf[i] = infos[i].key;
+        i += 1;
     }
     buf
 }
@@ -195,10 +191,10 @@ where
 /// Writes the response header for a given request header to the start of
 /// `out`, returning the remaining bytes.
 #[inline(never)]
-fn write_response_header<'a>(
+fn write_response_header<'out>(
     rqst_hedr: &Header,
-    out: &'a mut [u8],
-) -> Result<&'a mut [u8], ServerError> {
+    out: &'out mut [u8],
+) -> Result<&'out mut [u8], ServerError> {
     let hedr = Header {
         op: Operation::Response,
         ..*rqst_hedr
@@ -214,7 +210,7 @@ pub const fn flat_schemas<const N: usize>(info: &InterfaceInfo) -> [&'static Dat
     let mut out = [&DataModelType::Unit; N];
     let mut i = 0;
     while i < info.methods.len() {
-        out[2 * i] = info.methods[i].req_schema;
+        out[2 * i] = info.methods[i].rqst_schema;
         out[2 * i + 1] = info.methods[i].resp_schema;
         i += 1;
     }
@@ -242,7 +238,7 @@ pub const fn method_limits<const N: usize>(info: &InterfaceInfo) -> [(Key, Forwa
         max_rqst_frame: None,
         max_resp_frame: None,
     };
-    let mut out = [(Key::from_bytes([0u8; 8]), none); N];
+    let mut out = [(Key::from_bytes([0; 8]), none); N];
     let mut i = 0;
     while i < N {
         out[i] = (

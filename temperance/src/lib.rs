@@ -231,6 +231,7 @@
 //!      * Always `body`. May have the lifetime `'rqst` or `'resp`.
 
 #![cfg_attr(not(feature = "std"), no_std)]
+#![warn(missing_docs)]
 
 mod macro_support;
 mod macros;
@@ -266,7 +267,9 @@ pub mod __private {
 /// Contains a reference to a request header and request body.
 #[derive(Debug, Clone, Copy)]
 pub struct Request<'rqst, T> {
+    /// The request's header
     pub hedr: &'rqst wire::Header,
+    /// The deserialized request body
     pub body: &'rqst T,
 }
 
@@ -275,8 +278,8 @@ pub struct Request<'rqst, T> {
 /// Like `Request`, but the body has not been deserialized.
 ///
 /// It is always made from a whole frame, so its header is the one at the start
-/// of the frame's bytes. The frame is borrowed mutably, so that a server can
-/// rewrite it in place, e.g. to forward it to another server.
+/// of the frame's bytes. The frame is borrowed mutably so that a server can
+/// rewrite it in place, such as when forwarding it to another server.
 #[derive(Debug)]
 pub struct RequestRaw<'rqst> {
     hedr: wire::Header,
@@ -298,8 +301,8 @@ impl<'rqst> RequestRaw<'rqst> {
 
     /// The request's body, after the header
     pub fn body(&self) -> &[u8] {
-        // `from_frame` checked the length, but the optimizer can't see that,
-        // so this avoids a panic path where it's inlined.
+        // `from_frame` checked the length but the optimizer can't see that.
+        // This avoids a panic path where it's inlined.
         self.frame.get(wire::HEADER_LEN..).unwrap_or_default()
     }
 
@@ -318,6 +321,8 @@ impl<'rqst> RequestRaw<'rqst> {
 /// Owned view of a response
 #[derive(Debug)]
 pub struct Response<U> {
+    /// The response's header
     pub hedr: wire::Header,
+    /// The deserialized response body
     pub body: U,
 }

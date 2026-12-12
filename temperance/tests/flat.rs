@@ -92,7 +92,7 @@ fn expected(name: &str, info: &InterfaceInfo) -> OwnedInterfaceInfo {
             .map(|m| OwnedMethodInfo {
                 name: m.name.to_string(),
                 key: m.key,
-                req_schema: OwnedDataModelType::from(m.req_schema),
+                rqst_schema: OwnedDataModelType::from(m.rqst_schema),
                 resp_schema: OwnedDataModelType::from(m.resp_schema),
             })
             .collect(),
