@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "temperance"
-version = "3.0.0-rc.2"
+version = "3.0.0-rc.5"
 dependencies = [
  "nprpc",
  "postcard 2.0.0-rc.5",
@@ -451,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "temperance-udp"
-version = "3.0.0-rc.2"
+version = "3.0.0-rc.5"
 dependencies = [
  "postcard-schema",
  "serde",
