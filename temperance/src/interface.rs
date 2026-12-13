@@ -44,7 +44,7 @@ pub trait Method {
     ///
     /// [`WireVersion::V1`]: crate::wire::WireVersion::V1
     #[cfg(feature = "legacy-keys")]
-    const KEY_V1: Key = postcard_schema::legacy::key_v2::Flavor::PostcardSchemaNgV0_4.key(
+    const KEY_V1: Key = postcard_schema_legacy::key_v2::Flavor::PostcardSchemaNgV0_4.key(
         // Not `KEY_OPTIONS`. V1 servers use the options of postcard-schema-ng
         // 0.4's `hash_max_size`, so these must not change when `KEY_OPTIONS`
         // does.

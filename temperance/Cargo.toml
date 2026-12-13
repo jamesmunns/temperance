@@ -1,6 +1,6 @@
 [package]
 name = "temperance"
-version = "3.0.0-rc.2"
+version = "3.0.0-rc.5"
 authors = ["James Munns <me@jamesmunns.com>"]
 edition = "2024"
 readme = "README.md"
@@ -23,14 +23,16 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 postcard.workspace = true
 postcard-schema.workspace = true
+postcard-schema-table.workspace = true
+postcard-schema-legacy = { workspace = true, optional = true }
 serde = { version = "1.0.230", default-features = false, features = ["derive"] }
 thiserror.workspace = true
 
 [features]
-std = ["postcard-schema/std", "thiserror/std"]
+std = ["postcard-schema/std", "postcard-schema-table/std", "thiserror/std"]
 default = ["std"]
 # Let clients talk to servers that speak `WireVersion::V1`
-legacy-keys = ["postcard-schema/legacy-key-v2"]
+legacy-keys = ["dep:postcard-schema-legacy"]
 
 [dev-dependencies]
 # The last release before wire version 2, speaks `WireVersion::V1`

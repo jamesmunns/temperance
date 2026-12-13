@@ -299,7 +299,7 @@ mod test {
     #[cfg(feature = "legacy-keys")]
     #[test]
     fn error_key_v1_is_computed_key() {
-        let computed = postcard_schema::legacy::key_v2::Flavor::PostcardSchemaNgV0_4.key(
+        let computed = postcard_schema_legacy::key_v2::Flavor::PostcardSchemaNgV0_4.key(
             &postcard_schema::Options::DEFAULT,
             &[
                 Item::String("error"),

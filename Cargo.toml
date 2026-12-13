@@ -7,6 +7,8 @@ members = ["demo/demo-api",
 ]
 
 [workspace.dependencies]
-postcard = "2.0.0-rc.2"
-postcard-schema = { version = "0.5.0-rc.2", features = ["derive"] }
+postcard = "2.0.0-rc.5"
+postcard-schema = { version = "1.0.0-rc.5", features = ["derive"] }
+postcard-schema-table = "1.0.0-rc.5"
+postcard-schema-legacy = "1.0.0-rc.5"
 thiserror = { version = "2.0.0", default-features = false }

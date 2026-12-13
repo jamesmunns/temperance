@@ -242,7 +242,7 @@ fn bad_input() {
 
 #[test]
 fn limits() {
-    use postcard_schema::table::TableLimits;
+    use postcard_schema_table::TableLimits;
     let mut limits = TableLimits::default();
     limits.max_nodes = 3;
     assert!(matches!(
