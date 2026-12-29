@@ -516,11 +516,20 @@ where
         seqno,
         key,
     };
-    exchange_frame(io, &hedr_rqst, rqst_buf, body_len, resp_buf, max_resp_frame)
+    let body = exchange_frame(io, &hedr_rqst, rqst_buf, body_len, resp_buf, max_resp_frame)?;
+
+    // `read_response_header` only accepts a response if the rest of its
+    // header is the same as the request's. Building it here means that callers
+    // that don't use it don't pay for passing it back.
+    let hedr = Header {
+        op: Operation::Response,
+        ..hedr_rqst
+    };
+    Ok(RawResponse { hedr, body })
 }
 
 /// Writes the request header in front of a body of `body_len` bytes, sends the
-/// frame, and checks the response header.
+/// frame, checks the response header, and gives back the response body.
 ///
 /// This is generic only over the [`Io`] and not over the [`Backend`], method or
 /// [`Storage`]. One copy is shared by all methods and interfaces of a client
@@ -532,14 +541,21 @@ fn exchange_frame<'resp, I>(
     body_len: usize,
     resp_buf: &'resp mut [u8],
     max_resp_frame: Option<usize>,
-) -> Result<RawResponse<'resp>, ClientIoError<I::Error>>
+) -> Result<&'resp [u8], ClientIoError<I::Error>>
 where
     I: Io + ?Sized,
 {
     hedr_rqst
         .write_to(rqst_buf)
         .map_err(ClientError::RequestHeaderSerialize)?;
-    let used = &rqst_buf[..HEADER_LEN + body_len];
+    // `body_len` always fits. Without the check, every client also needs the
+    // code to panic if it doesn't.
+    let used = HEADER_LEN
+        .checked_add(body_len)
+        .and_then(|len| rqst_buf.get(..len))
+        .ok_or(ClientError::RequestHeaderSerialize(
+            HeaderError::BufferTooShort,
+        ))?;
 
     // Exchange...
     let (hedr_resp, len) =
@@ -555,10 +571,7 @@ where
         return Err(ClientError::Server(err).into());
     }
 
-    Ok(RawResponse {
-        hedr: hedr_resp,
-        body,
-    })
+    Ok(body)
 }
 
 /// How many replies to earlier requests are skipped while waiting for the
