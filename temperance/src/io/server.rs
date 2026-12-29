@@ -1,6 +1,6 @@
 //! Items relevant for server and server operations
 
-use core::{fmt::Debug, ops::ControlFlow};
+use core::{fmt::Debug, net::SocketAddr, ops::ControlFlow};
 
 use crate::{
     RequestRaw,
@@ -286,15 +286,45 @@ fn send_error<I: Io + ?Sized>(
     io.send_one_frame_raw(meta, &resp_buf[..HEADER_LEN + body_len])
 }
 
+/// Metadata that a server can get from the [`Io::Meta`] `T`
+///
+/// A server that implements `Server<M>` can be used with any [`Io`] where `M`
+/// implements `FromMeta<Io::Meta>`. Every `Io` can be used with `()`, which is
+/// the default for servers that don't need to know where a request came from.
+#[diagnostic::on_unimplemented(
+    message = "a server can't get `{Self}` as request metadata from this transport",
+    label = "this transport's metadata is `{T}`",
+    note = "servers that implement `Server` instead of `Server<{Self}>` work with any transport"
+)]
+pub trait FromMeta<T> {
+    /// Makes this from the `Io`'s metadata
+    fn from_meta(meta: &T) -> Self;
+}
+
+impl<T> FromMeta<T> for () {
+    #[inline]
+    fn from_meta(_: &T) -> Self {}
+}
+
+impl FromMeta<SocketAddr> for SocketAddr {
+    #[inline]
+    fn from_meta(meta: &SocketAddr) -> Self {
+        *meta
+    }
+}
+
 /// Receives and serves (at most) one request with the given dispatcher function
 ///
 /// On success, the returned [`Served`] reports whether nothing, an error or a
 /// normal response was sent.
 ///
 /// Returns `Err` when the `Io` fails or no response could be produced at all.
-pub fn serve_one_with_dispatcher<B: Backend>(
+pub fn serve_one_with_dispatcher<B: Backend, M: FromMeta<<B::Io as Io>::Meta>>(
     backend: &mut B,
-    dispatcher: impl for<'a> FnOnce(&mut RequestRaw<'_>, &'a mut [u8]) -> Result<&'a [u8], ServerError>,
+    dispatcher: impl for<'a> FnOnce(
+        &mut RequestRaw<'_, M>,
+        &'a mut [u8],
+    ) -> Result<&'a [u8], ServerError>,
 ) -> Result<Served, ServerIoError<<B::Io as Io>::Error>> {
     let (storage, io) = backend.parts();
     let StorageView { rqst_buf, resp_buf } = storage.buffers();
@@ -311,7 +341,7 @@ pub fn serve_one_with_dispatcher<B: Backend>(
         return Ok(Served::Rejected(err));
     };
 
-    let mut rqst_raw = match RequestRaw::from_frame(raw) {
+    let mut rqst_raw = match RequestRaw::with_meta(raw, M::from_meta(&meta)) {
         Ok(r) => r,
         Err(e) => {
             let err = match e {

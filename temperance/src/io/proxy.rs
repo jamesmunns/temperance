@@ -110,10 +110,10 @@ impl ForwardLimits {
 /// to earlier requests are skipped as described for [`ProxyLink`]. The reply is
 /// checked against the request's header and given back with the client's
 /// sequence number. This also passes on error responses from the other server.
-pub fn forward_one<'out, I: client::Io + ?Sized>(
+pub fn forward_one<'out, I: client::Io + ?Sized, M>(
     link: &mut ProxyLink<I>,
     limits: ForwardLimits,
-    rqst: &mut RequestRaw<'_>,
+    rqst: &mut RequestRaw<'_, M>,
     out: &'out mut [u8],
 ) -> Result<&'out [u8], ServerError> {
     // WE (the gateway) may have had enough space to store this request even

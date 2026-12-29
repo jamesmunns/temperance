@@ -229,12 +229,12 @@ macro_rules! interface {
             }
 
             #[doc = concat!("The `", stringify!($mod_name), "` interface server trait")]
-            pub trait Server {
+            pub trait Server<__Meta = ()> {
                 // Generate all of the user-filled method declarations
                 $(
                     $(#[doc = $mthd_doc])*
                     $(#[cfg($mthd_cfg)])?
-                    fn $mthd<'rqst, 'resp>(&'resp mut self, rqst: $crate::Request<$rqst_ty>) -> $resp_ty;
+                    fn $mthd<'rqst, 'resp>(&'resp mut self, rqst: $crate::Request<$rqst_ty, __Meta>) -> $resp_ty;
                 )*
 
                 /// This method is the prime dispatcher. It takes a processed header and raw body,
@@ -249,7 +249,7 @@ macro_rules! interface {
                 /// [`compose_interfaces!`]: crate::compose_interfaces
                 fn try_dispatch_one<'out>(
                     &mut self,
-                    rqst_raw: &mut RequestRaw<'_>,
+                    rqst_raw: &mut RequestRaw<'_, __Meta>,
                     output: &'out mut [u8],
                 ) -> $crate::io::server::Dispatched<'out> {
                     // This block ensures that there are no key collisions in all methods
@@ -284,11 +284,12 @@ macro_rules! interface {
                             );
                             if key == KEY {
                                 return ::core::ops::ControlFlow::Break(
-                                    $crate::__private::process_method_request::<methods::$mthd, _>(
+                                    $crate::__private::process_method_request::<methods::$mthd, _, _>(
                                         hedr,
                                         body,
+                                        rqst_raw.meta(),
                                         output,
-                                        |rqst| <Self as Server>::$mthd(self, rqst)
+                                        |rqst| <Self as Server<__Meta>>::$mthd(self, rqst)
                                     )
                                 );
                             }
@@ -303,7 +304,7 @@ macro_rules! interface {
                 /// the key didn't match.
                 fn dispatch_one<'out>(
                     &mut self,
-                    rqst_raw: &mut RequestRaw<'_>,
+                    rqst_raw: &mut RequestRaw<'_, __Meta>,
                     output: &'out mut [u8],
                 ) -> Result<&'out [u8], $crate::ServerError> {
                     match self.try_dispatch_one(rqst_raw, output) {
@@ -333,8 +334,11 @@ macro_rules! interface {
                 fn serve_one<B: $crate::io::server::Backend>(
                     &mut self,
                     backend: &mut B,
-                ) -> Result<$crate::io::server::Served, $crate::io::server::ServerIoError<<B::Io as $crate::io::server::Io>::Error>> {
-                    $crate::io::server::serve_one_with_dispatcher::<B>(
+                ) -> Result<$crate::io::server::Served, $crate::io::server::ServerIoError<<B::Io as $crate::io::server::Io>::Error>>
+                where
+                    __Meta: $crate::io::server::FromMeta<<B::Io as $crate::io::server::Io>::Meta>,
+                {
+                    $crate::io::server::serve_one_with_dispatcher::<B, __Meta>(
                         backend,
                         |rqst_raw, resp_buf| self.dispatch_one(rqst_raw, resp_buf)
                     )
@@ -484,14 +488,14 @@ macro_rules! compose_interfaces {
             }
 
             #[doc = concat!("The `", stringify!($mod_name), "` composite interface server trait")]
-            pub trait Server {
+            pub trait Server<__Meta = ()> {
                 /// Dispatches to the first composed interface with a matching method
                 ///
                 /// Returns `Continue` with the untouched `output` buffer if the key
                 /// didn't match a method of any of the composed interfaces.
                 fn try_dispatch_one<'out>(
                     &mut self,
-                    rqst_raw: &mut $crate::RequestRaw<'_>,
+                    rqst_raw: &mut $crate::RequestRaw<'_, __Meta>,
                     output: &'out mut [u8],
                 ) -> $crate::io::server::Dispatched<'out>;
 
@@ -499,7 +503,7 @@ macro_rules! compose_interfaces {
                 /// the key didn't match.
                 fn dispatch_one<'out>(
                     &mut self,
-                    rqst_raw: &mut $crate::RequestRaw<'_>,
+                    rqst_raw: &mut $crate::RequestRaw<'_, __Meta>,
                     output: &'out mut [u8],
                 ) -> Result<&'out [u8], $crate::ServerError> {
                     match self.try_dispatch_one(rqst_raw, output) {
@@ -529,8 +533,11 @@ macro_rules! compose_interfaces {
                 fn serve_one<B: $crate::io::server::Backend>(
                     &mut self,
                     backend: &mut B,
-                ) -> Result<$crate::io::server::Served, $crate::io::server::ServerIoError<<B::Io as $crate::io::server::Io>::Error>> {
-                    $crate::io::server::serve_one_with_dispatcher::<B>(
+                ) -> Result<$crate::io::server::Served, $crate::io::server::ServerIoError<<B::Io as $crate::io::server::Io>::Error>>
+                where
+                    __Meta: $crate::io::server::FromMeta<<B::Io as $crate::io::server::Io>::Meta>,
+                {
+                    $crate::io::server::serve_one_with_dispatcher::<B, __Meta>(
                         backend,
                         |rqst_raw, resp_buf| self.dispatch_one(rqst_raw, resp_buf)
                     )
@@ -541,13 +548,13 @@ macro_rules! compose_interfaces {
             // traits of all the composed interfaces. A server that serves some
             // interfaces itself and forwards the rest to other servers
             // uses `route_interfaces!` instead.
-            impl<T> Server for T
+            impl<T, __Meta> Server<__Meta> for T
             where
-                $(T: $($segment)::+::Server,)*
+                $(T: $($segment)::+::Server<__Meta>,)*
             {
                 fn try_dispatch_one<'out>(
                     &mut self,
-                    rqst_raw: &mut $crate::RequestRaw<'_>,
+                    rqst_raw: &mut $crate::RequestRaw<'_, __Meta>,
                     output: &'out mut [u8],
                 ) -> $crate::io::server::Dispatched<'out> {
                     // Check all the merged keys to make sure that none of the composed
@@ -572,7 +579,7 @@ macro_rules! compose_interfaces {
                         // path too, which is NLL problem case #3:
                         // https://rust-lang.github.io/rfcs/2094-nll.html#problem-case-3-conditional-control-flow-across-functions
                         // Revisit this once Polonius lands someday.
-                        let output = match <Self as $($segment)::+::Server>::try_dispatch_one(self, rqst_raw, output) {
+                        let output = match <Self as $($segment)::+::Server<__Meta>>::try_dispatch_one(self, rqst_raw, output) {
                             ::core::ops::ControlFlow::Break(res) => return ::core::ops::ControlFlow::Break(res),
                             ::core::ops::ControlFlow::Continue(output) => output,
                         };
@@ -597,6 +604,10 @@ macro_rules! compose_interfaces {
 /// * `proxy(field)`: requests are forwarded over `server.field` and the
 ///   other server's response is sent back. The field is a [`ProxyLink`] around
 ///   a client [`Io`].
+///
+/// If the `local` routes use a request's metadata, then they all have to
+/// implement `Server<M>` for the same `M`, which is given as `meta: M` after
+/// `server`. Forwarded requests don't include the original metadata.
 ///
 /// ## Example
 ///
@@ -698,6 +709,7 @@ macro_rules! route_interfaces {
     (
         mod: $mod_name:ident,
         server: $server:ty,
+        meta: $meta:ty,
         routes: [
             $(
                 $($segment:ident)::+ => $kind:ident $(($field:ident))?
@@ -748,14 +760,14 @@ macro_rules! route_interfaces {
             }
 
             /// Serves each route of this interface, either locally or by forwarding
-            pub trait Server {
+            pub trait Server<__Meta = ()> {
                 /// Offers the request to each route in turn, in the order they were listed
                 ///
                 /// Returns `Continue` with the untouched `output` buffer if the key didn't
                 /// match a method of any route.
                 fn try_dispatch_one<'out>(
                     &mut self,
-                    rqst_raw: &mut $crate::RequestRaw<'_>,
+                    rqst_raw: &mut $crate::RequestRaw<'_, __Meta>,
                     output: &'out mut [u8],
                 ) -> $crate::io::server::Dispatched<'out>;
 
@@ -763,7 +775,7 @@ macro_rules! route_interfaces {
                 /// the key didn't match.
                 fn dispatch_one<'out>(
                     &mut self,
-                    rqst_raw: &mut $crate::RequestRaw<'_>,
+                    rqst_raw: &mut $crate::RequestRaw<'_, __Meta>,
                     output: &'out mut [u8],
                 ) -> Result<&'out [u8], $crate::ServerError> {
                     match self.try_dispatch_one(rqst_raw, output) {
@@ -797,8 +809,11 @@ macro_rules! route_interfaces {
                 fn serve_one<B: $crate::io::server::Backend>(
                     &mut self,
                     backend: &mut B,
-                ) -> Result<$crate::io::server::Served, $crate::io::server::ServerIoError<<B::Io as $crate::io::server::Io>::Error>> {
-                    $crate::io::server::serve_one_with_dispatcher::<B>(
+                ) -> Result<$crate::io::server::Served, $crate::io::server::ServerIoError<<B::Io as $crate::io::server::Io>::Error>>
+                where
+                    __Meta: $crate::io::server::FromMeta<<B::Io as $crate::io::server::Io>::Meta>,
+                {
+                    $crate::io::server::serve_one_with_dispatcher::<B, __Meta>(
                         backend,
                         |rqst_raw, resp_buf| self.dispatch_one(rqst_raw, resp_buf)
                     )
@@ -806,10 +821,10 @@ macro_rules! route_interfaces {
             }
         }
 
-        impl $mod_name::Server for $server {
+        impl $mod_name::Server<$meta> for $server {
             fn try_dispatch_one<'out>(
                 &mut self,
-                rqst_raw: &mut $crate::RequestRaw<'_>,
+                rqst_raw: &mut $crate::RequestRaw<'_, $meta>,
                 output: &'out mut [u8],
             ) -> $crate::io::server::Dispatched<'out> {
                 const _: () = assert!(
@@ -840,8 +855,22 @@ macro_rules! route_interfaces {
         }
     };
 
+    // `meta` defaults to `()` if it's not given
+    (
+        mod: $mod_name:ident,
+        server: $server:ty,
+        routes: $routes:tt
+    ) => {
+        $crate::route_interfaces! {
+            mod: $mod_name,
+            server: $server,
+            meta: (),
+            routes: $routes
+        }
+    };
+
     (@route $self:ident, $rqst:ident, $out:ident, [$($segment:ident)::+] local) => {
-        <Self as $($segment)::+::Server>::try_dispatch_one($self, $rqst, $out)
+        <Self as $($segment)::+::Server<_>>::try_dispatch_one($self, $rqst, $out)
     };
 
     (@route $self:ident, $rqst:ident, $out:ident, [$($segment:ident)::+] proxy($field:ident)) => {
