@@ -265,13 +265,27 @@ pub mod __private {
 
 /// Borrowed view of a request
 ///
-/// Contains a reference to a request header and request body.
+/// Contains a reference to a request header, body, and optionally metadata.
+///
+/// ## Metadata
+///
+/// `M` is what the server gets to know about where the request came from, such
+/// as the client's address. It's `()` for servers that don't use this. See
+/// [`FromMeta`](io::server::FromMeta) for more details and implementation.
+///
+/// In most cases, you don't actually WANT to expose metadata to server impls,
+/// as this ends up coupling the server impl to a single transport. In some
+/// cases, this is desirable, for example if you want to filter certain methods
+/// to certain callers.
 #[derive(Debug, Clone, Copy)]
-pub struct Request<'rqst, T> {
+#[non_exhaustive]
+pub struct Request<'rqst, T, M = ()> {
     /// The request's header
     pub hedr: &'rqst wire::Header,
     /// The deserialized request body
     pub body: &'rqst T,
+    /// The request's metadata
+    pub meta: &'rqst M,
 }
 
 /// Borrowed view of a request
@@ -282,17 +296,31 @@ pub struct Request<'rqst, T> {
 /// of the frame's bytes. The frame is borrowed mutably so that a server can
 /// rewrite it in place, such as when forwarding it to another server.
 #[derive(Debug)]
-pub struct RequestRaw<'rqst> {
+pub struct RequestRaw<'rqst, M = ()> {
     hedr: wire::Header,
     frame: &'rqst mut [u8],
+    meta: M,
 }
 
 impl<'rqst> RequestRaw<'rqst> {
     /// Reads the header at the start of `frame`, as
     /// [`Header::read_from`](wire::Header::read_from) does
     pub fn from_frame(frame: &'rqst mut [u8]) -> Result<Self, wire::HeaderError> {
+        Self::with_meta(frame, ())
+    }
+}
+
+impl<'rqst, M> RequestRaw<'rqst, M> {
+    /// Like [`from_frame`](RequestRaw::from_frame), for a server that uses the
+    /// metadata `meta`
+    pub fn with_meta(frame: &'rqst mut [u8], meta: M) -> Result<Self, wire::HeaderError> {
         let (hedr, _body) = wire::Header::read_from(frame)?;
-        Ok(Self { hedr, frame })
+        Ok(Self { hedr, frame, meta })
+    }
+
+    /// The request's metadata
+    pub fn meta(&self) -> &M {
+        &self.meta
     }
 
     /// The request's header

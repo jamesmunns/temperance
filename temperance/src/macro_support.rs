@@ -148,9 +148,10 @@ pub const fn extract_keys<const N: usize>(infos: &[MethodInfo]) -> [Key; N] {
 /// Handles the deserialization + serialization details when the specific method
 /// has been selected to be dispatched to.
 #[inline]
-pub fn process_method_request<'rqst, 'resp, 'out, M: Method, F>(
+pub fn process_method_request<'rqst, 'resp, 'out, M: Method, F, Meta>(
     hedr: &Header,
     body: &'rqst [u8],
+    meta: &Meta,
     out: &'out mut [u8],
     func: F,
 ) -> Result<&'out [u8], ServerError>
@@ -161,7 +162,7 @@ where
     //
     // This is a hrtb lifetime because we choose the lifetime inside of this
     // function, rather than based on something passed in like 'rqst or 'resp.
-    F: for<'here> FnOnce(Request<'here, M::Request<'rqst>>) -> M::Response<'resp>,
+    F: for<'here> FnOnce(Request<'here, M::Request<'rqst>, Meta>) -> M::Response<'resp>,
     M::Request<'rqst>: serde::Deserialize<'rqst>,
     M::Response<'resp>: serde::Serialize,
 {
@@ -176,7 +177,11 @@ where
     //
     // This is where the `'here` lifetime starts, with this borrow of the
     // deserialized request body.
-    let rqst = Request { hedr, body: &body };
+    let rqst = Request {
+        hedr,
+        body: &body,
+        meta,
+    };
     let resp = func(rqst);
     // The `'here` lifetime could end here.
 
@@ -255,10 +260,10 @@ pub const fn method_limits<const N: usize>(info: &InterfaceInfo) -> [(Key, Forwa
 /// Returns `Continue` with the untouched `out` buffer if no route matched, so
 /// the request can be offered to the next route.
 #[inline]
-pub fn try_forward<'out, I: client::Io + ?Sized>(
+pub fn try_forward<'out, I: client::Io + ?Sized, M>(
     link: &mut ProxyLink<I>,
     routes: &[(Key, ForwardLimits)],
-    rqst_raw: &mut RequestRaw<'_>,
+    rqst_raw: &mut RequestRaw<'_, M>,
     out: &'out mut [u8],
 ) -> Dispatched<'out> {
     // Keys are compared as `u64`s as in `interface!`'s dispatch.
