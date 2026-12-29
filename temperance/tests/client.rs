@@ -117,6 +117,41 @@ fn call_after(stale: Vec<Vec<u8>>, reply: Vec<u8>) -> Result<u32, ClientIoError<
     backend.double(&21).map(|resp| resp.body)
 }
 
+/// A backend can borrow its buffers, and use them for more than one call
+#[test]
+fn borrowed_storage() {
+    struct Borrowing<'a> {
+        bufs: &'a mut Bufs,
+        io: FakeIo,
+    }
+
+    impl<'a> Backend for Borrowing<'a> {
+        type Storage = &'a mut Bufs;
+        type Io = FakeIo;
+        type Policy = StandardPolicy;
+
+        fn next_sequence_number(&mut self) -> u16 {
+            42
+        }
+
+        fn parts(&mut self) -> (&mut &'a mut Bufs, &mut FakeIo) {
+            (&mut self.bufs, &mut self.io)
+        }
+    }
+
+    let mut bufs = Bufs::new();
+    for n in [42u32, 43] {
+        let mut backend = Borrowing {
+            bufs: &mut bufs,
+            io: FakeIo {
+                reply: frame(Operation::Response, 42, DOUBLE, &n),
+                stale: VecDeque::new(),
+            },
+        };
+        assert_eq!(backend.double(&21).unwrap().body, n);
+    }
+}
+
 #[test]
 fn response() {
     let reply = frame(Operation::Response, 42, DOUBLE, &42u32);
