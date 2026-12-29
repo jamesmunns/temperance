@@ -161,6 +161,12 @@ pub enum VersionSelect {
 ///     }
 /// }
 /// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a client transport",
+    label = "this has to implement `temperance::io::client::Io`",
+    note = "an `Io` sends and receives raw frames, for a client or a `ProxyLink` to use",
+    note = "a client is not an `Io`, so give a `ProxyLink` the client's transport instead"
+)]
 pub trait Io {
     /// The I/O specific error type
     type Error: Debug;
