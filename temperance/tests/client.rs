@@ -9,7 +9,7 @@ use temperance::interface;
 use temperance::{
     ClientError, ClientIoError, autobuffer,
     interface::Method,
-    io::client::{Backend, Io},
+    io::client::{Backend, ClientPolicy, Io, StandardPolicy},
     wire::{HEADER_LEN, Header, HeaderError, Operation, WIRE_VERSION, WireError, WireVersion},
 };
 
@@ -73,6 +73,7 @@ struct TestBackend {
 impl Backend for TestBackend {
     type Storage = Bufs;
     type Io = FakeIo;
+    type Policy = StandardPolicy;
 
     /// Every request uses sequence number 42
     fn next_sequence_number(&mut self) -> u16 {
@@ -427,4 +428,77 @@ fn too_many_stale_replies() {
         call_after(stale, reply),
         Err(ClientIoError::Client(ClientError::ResponseBadSeqno))
     );
+}
+
+/// Only keeps whether the `Io` or the client failed
+struct WhoFailed;
+
+#[derive(Debug, PartialEq)]
+enum Failed {
+    Io,
+    Client,
+}
+
+impl<E> ClientPolicy<E> for WhoFailed {
+    type Error = Failed;
+
+    fn convert_error(err: ClientIoError<E>) -> Failed {
+        match err {
+            ClientIoError::Io(_) => Failed::Io,
+            _ => Failed::Client,
+        }
+    }
+}
+
+/// Like [`TestBackend`], with another [`ClientPolicy`]
+struct PolicyBackend(TestBackend);
+
+impl Backend for PolicyBackend {
+    type Storage = Bufs;
+    type Io = FakeIo;
+    type Policy = WhoFailed;
+
+    fn next_sequence_number(&mut self) -> u16 {
+        self.0.next_sequence_number()
+    }
+
+    fn parts(&mut self) -> (&mut Bufs, &mut FakeIo) {
+        self.0.parts()
+    }
+}
+
+#[test]
+fn error_policy_converts_errors() {
+    let call = |reply| {
+        let mut backend = PolicyBackend(TestBackend {
+            bufs: Bufs::new(),
+            io: FakeIo {
+                reply,
+                stale: VecDeque::new(),
+            },
+        });
+        backend.double(&21).map(|resp| resp.body)
+    };
+
+    let good = frame(Operation::Response, 42, DOUBLE, &42u32);
+    assert_eq!(call(good.clone()), Ok(42));
+
+    // one error from each source
+    let mut trailing = good.clone();
+    trailing.push(0);
+    let bad = [
+        good[..HEADER_LEN - 1].to_vec(),
+        good[..HEADER_LEN].to_vec(),
+        trailing,
+        frame(Operation::Response, 41, DOUBLE, &42u32),
+        frame(
+            Operation::ErrorResponse,
+            42,
+            WireError::KEY,
+            &WireError::SERVER_UNKNOWN_METHOD,
+        ),
+    ];
+    for reply in bad {
+        assert_eq!(call(reply), Err(Failed::Client));
+    }
 }

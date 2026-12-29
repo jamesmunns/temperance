@@ -148,6 +148,7 @@ impl<S: Storage> UdpClient<S> {
 impl<S: Storage> Backend for UdpClient<S> {
     type Storage = S;
     type Io = ConnectedUdpSocket;
+    type Policy = temperance::io::client::StandardPolicy;
 
     fn next_sequence_number(&mut self) -> u16 {
         let now = self.seqno;

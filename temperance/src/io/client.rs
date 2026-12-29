@@ -1,11 +1,11 @@
 //! Items for clients: the client [`Io`] and [`Backend`] traits and errors
 
-use core::fmt::Debug;
+use core::{convert::Infallible, fmt::Debug};
 
 use postcard_schema::{Schema, key::Key};
 
 use crate::{
-    Response,
+    Response, SerError,
     interface::{Method, MethodInfo},
     io::{Storage, StorageView},
     wire::{HEADER_LEN, Header, HeaderError, Operation, WireError, WireVersion},
@@ -207,6 +207,92 @@ pub trait Io {
     ) -> Result<Option<usize>, Self::Error>;
 }
 
+/// How a client checks responses, and what its calls return for errors
+///
+/// Used as [`Backend::Policy`]. Most clients should use [`StandardPolicy`].
+///
+/// Sometimes, custom policies are useful for a client that would treat most
+/// errors in the same way, such as one that panics if it and the server
+/// disagree about the interface.
+///
+/// Errors are converted, so details that a policy ignores usually don't
+/// cost any code size (assuming a sufficiently benevolent optimizer).
+///
+/// ```rust
+/// use temperance::io::client::{ClientIoError, ClientPolicy};
+///
+/// /// Only gives back errors from the `Io`
+/// struct IoErrors;
+///
+/// impl<E> ClientPolicy<E> for IoErrors {
+///     type Error = E;
+///
+///     fn convert_error(err: ClientIoError<E>) -> E {
+///         match err {
+///             ClientIoError::Io(e) => e,
+///             _ => panic!("invalid response"),
+///         }
+///     }
+/// }
+/// ```
+pub trait ClientPolicy<E> {
+    /// The error type of the client's calls
+    type Error;
+
+    /// Converts an error into the one that is returned
+    ///
+    /// `E` is the [`Io::Error`] of the client's [`Io`].
+    fn convert_error(err: ClientIoError<E>) -> Self::Error;
+
+    /// Checks that `frame` is a response to the request with the header `rqst`
+    ///
+    /// By default, this checks the whole header. A policy can check less if its
+    /// [`Io`] can only receive the response to the request that it just sent.
+    /// This must not accept an error response, as its body would be decoded as
+    /// the method's response.
+    ///
+    /// An incorrect policy impl cannot lead to safety violations as
+    /// deserialization is still checked by postcard, but could potentially
+    /// lead to type confusion or unexpected errors.
+    #[inline]
+    fn check_response(rqst: &Header, frame: &[u8]) -> Result<(), ClientError> {
+        let (hedr, body) = read_response_header(rqst, frame)?;
+        if hedr.op == Operation::ErrorResponse {
+            let err = take_body::<WireError, StandardPolicy, Infallible>(body);
+            return Err(match err {
+                Ok(err) => ClientError::Server(err),
+                Err(ClientIoError::Client(e)) => e,
+                Err(ClientIoError::Io(e)) => match e {},
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The [`ClientPolicy`] that checks the whole header, and leaves
+/// [`ClientIoError`] as-is
+#[derive(Debug, Clone, Copy)]
+pub struct StandardPolicy;
+
+impl<E> ClientPolicy<E> for StandardPolicy {
+    type Error = ClientIoError<E>;
+
+    #[inline]
+    fn convert_error(err: ClientIoError<E>) -> Self::Error {
+        err
+    }
+}
+
+/// The error type of a [`Backend`]'s calls
+pub type BackendError<B> =
+    <<B as Backend>::Policy as ClientPolicy<<<B as Backend>::Io as Io>::Error>>::Error;
+
+/// Converts a [`ClientError`] with the given policy
+#[inline]
+fn convert<P: ClientPolicy<E>, E>(err: ClientError) -> P::Error {
+    P::convert_error(ClientIoError::Client(err))
+}
+
 // TODO: "Backend" isn't a very meaningful name. Come up with a name that better
 // gets across that this contains room for ser/de as well as the I/O portion of
 // the work.
@@ -219,7 +305,7 @@ pub trait Io {
 /// and the UDP [`Io`] shown there:
 ///
 /// ```rust
-/// use temperance::io::client::Backend;
+/// use temperance::io::client::{Backend, StandardPolicy};
 /// use temperance::{autobuffer, interface};
 /// # use temperance::io::client::Io;
 /// # struct Udp(std::net::UdpSocket);
@@ -248,6 +334,7 @@ pub trait Io {
 /// impl Backend for MyClient {
 ///     type Storage = ExampleBufs;
 ///     type Io = Udp;
+///     type Policy = StandardPolicy;
 ///
 ///     fn next_sequence_number(&mut self) -> u16 {
 ///         self.seqno = self.seqno.wrapping_add(1);
@@ -271,6 +358,9 @@ pub trait Backend {
     type Storage: Storage;
     /// The [`Io`] implementation used by this [`Backend`]
     type Io: Io;
+    /// How this client checks responses, and what its calls return as their
+    /// error. Usually [`StandardPolicy`].
+    type Policy: ClientPolicy<<Self::Io as Io>::Error>;
 
     /// Returns the next sequence number to be used for outgoing requests
     ///
@@ -306,18 +396,16 @@ pub trait Backend {
     fn send_then_receive_typed_frames<'rqst, 'resp, M: Method>(
         &'resp mut self,
         rqst: &M::Request<'rqst>,
-    ) -> Result<Response<M::Response<'resp>>, ClientIoError<<Self::Io as Io>::Error>>
+    ) -> Result<Response<M::Response<'resp>>, BackendError<Self>>
     where
         M::Request<'rqst>: serde::Serialize,
         M::Response<'resp>: serde::Deserialize<'resp>,
     {
         let max_resp_frame = const { method_max_resp_frame(&M::INFO) };
         let RawResponse { hedr, body } = exchange(self, method_key::<M>, max_resp_frame, |buf| {
-            postcard::to_slice(rqst, buf)
-                .map(|used| used.len())
-                .map_err(ClientError::RequestSerialize)
+            postcard::to_slice(rqst, buf).map(|used| used.len())
         })?;
-        let body = take_body::<M::Response<'resp>>(body)?;
+        let body = take_body::<M::Response<'resp>, Self::Policy, _>(body)?;
         Ok(Response { hedr, body })
     }
 
@@ -338,7 +426,7 @@ pub trait Backend {
         &'resp mut self,
         key: Key,
         rqst_body: &[u8],
-    ) -> Result<RawResponse<'resp>, ClientIoError<<Self::Io as Io>::Error>> {
+    ) -> Result<RawResponse<'resp>, BackendError<Self>> {
         self.send_then_receive_raw_versioned(WireVersion::CURRENT, key, rqst_body)
     }
 
@@ -358,15 +446,15 @@ pub trait Backend {
         version: WireVersion,
         key: Key,
         rqst_body: &[u8],
-    ) -> Result<RawResponse<'resp>, ClientIoError<<Self::Io as Io>::Error>> {
+    ) -> Result<RawResponse<'resp>, BackendError<Self>> {
         if !cfg!(feature = "legacy-keys") && version != WireVersion::CURRENT {
-            return Err(ClientError::NoKeyForVersion(version).into());
+            return Err(convert::<Self::Policy, _>(ClientError::NoKeyForVersion(
+                version,
+            )));
         }
-        exchange_once(self, version, key, None, &|buf: &mut [u8]| {
+        exchange_once::<_, Self::Policy, _>(self, version, key, None, &|buf: &mut [u8]| {
             buf.get_mut(..rqst_body.len())
-                .ok_or(ClientError::RequestSerialize(
-                    postcard::SerializerError::PushError(postcard::BufferFull),
-                ))?
+                .ok_or(postcard::SerializerError::PushError(postcard::BufferFull))?
                 .copy_from_slice(rqst_body);
             Ok(rqst_body.len())
         })
@@ -407,25 +495,27 @@ fn exchange<'resp, B, K, F>(
     key_for: K,
     max_resp_frame: Option<usize>,
     write_body: F,
-) -> Result<RawResponse<'resp>, ClientIoError<<B::Io as Io>::Error>>
+) -> Result<RawResponse<'resp>, BackendError<B>>
 where
     B: Backend + ?Sized,
     K: Fn(WireVersion) -> Option<Key>,
-    F: Fn(&mut [u8]) -> Result<usize, ClientError>,
+    F: Fn(&mut [u8]) -> Result<usize, SerError>,
 {
     let version = match backend.version_select().copied() {
         None => WireVersion::CURRENT,
         Some(VersionSelect::Fixed(v)) => v,
         #[cfg(feature = "legacy-keys")]
         Some(VersionSelect::Auto) => {
-            return exchange_auto(backend, key_for, max_resp_frame, &write_body);
+            return exchange_auto(backend, key_for, max_resp_frame, &write_body)
+                .map_err(B::Policy::convert_error);
         }
         // Without V1 keys, `Auto` can only send `CURRENT`.
         #[cfg(not(feature = "legacy-keys"))]
         Some(VersionSelect::Auto) => WireVersion::CURRENT,
     };
-    let key = key_for(version).ok_or(ClientError::NoKeyForVersion(version))?;
-    exchange_once(backend, version, key, max_resp_frame, &write_body)
+    let key = key_for(version)
+        .ok_or_else(|| convert::<B::Policy, _>(ClientError::NoKeyForVersion(version)))?;
+    exchange_once::<_, B::Policy, _>(backend, version, key, max_resp_frame, &write_body)
 }
 
 /// [`exchange`] for [`VersionSelect::Auto`]
@@ -439,15 +529,21 @@ fn exchange_auto<'resp, B, K, F>(
 where
     B: Backend + ?Sized,
     K: Fn(WireVersion) -> Option<Key>,
-    F: Fn(&mut [u8]) -> Result<usize, ClientError>,
+    F: Fn(&mut [u8]) -> Result<usize, SerError>,
 {
     let first = WireVersion::CURRENT;
     let key = key_for(first).ok_or(ClientError::NoKeyForVersion(first))?;
 
     // The first response is found again after `set_version`, from its body's
     // length: frames are always at the start of the response buffer.
-    let first_try = exchange_once(&mut *backend, first, key, max_resp_frame, write_body)
-        .map(|resp| (resp.hedr, resp.body.len()));
+    let first_try = exchange_once::<_, StandardPolicy, _>(
+        &mut *backend,
+        first,
+        key,
+        max_resp_frame,
+        write_body,
+    )
+    .map(|resp| (resp.hedr, resp.body.len()));
     match first_try {
         Ok((hedr, body_len)) => {
             set_version(backend, first);
@@ -463,7 +559,7 @@ where
                 return Err(ClientError::ServerVersionMismatch(server).into());
             };
             set_version(backend, server);
-            exchange_once(backend, server, key, max_resp_frame, write_body)
+            exchange_once::<_, StandardPolicy, _>(backend, server, key, max_resp_frame, write_body)
         }
         // The server replied in our version, so we know it speaks it.
         Err(ClientIoError::Client(e @ ClientError::Server(_))) => {
@@ -489,16 +585,17 @@ fn set_version<B: Backend + ?Sized>(backend: &mut B, version: WireVersion) {
 /// number of bytes used.
 ///
 /// Sent with `version` and `key`, ignoring the [`VersionSelect`].
-fn exchange_once<'resp, B, F>(
+fn exchange_once<'resp, B, P, F>(
     backend: &'resp mut B,
     version: WireVersion,
     key: Key,
     max_resp_frame: Option<usize>,
     write_body: &F,
-) -> Result<RawResponse<'resp>, ClientIoError<<B::Io as Io>::Error>>
+) -> Result<RawResponse<'resp>, P::Error>
 where
     B: Backend + ?Sized,
-    F: Fn(&mut [u8]) -> Result<usize, ClientError> + ?Sized,
+    P: ClientPolicy<<B::Io as Io>::Error>,
+    F: Fn(&mut [u8]) -> Result<usize, SerError> + ?Sized,
 {
     let seqno = backend.next_sequence_number();
     let (storage, io) = backend.parts();
@@ -507,23 +604,33 @@ where
     // Only the body is written here, so that this is the only part that's
     // monomorphized for each method.
     let Some(body_buf) = rqst_buf.get_mut(HEADER_LEN..) else {
-        return Err(ClientError::RequestHeaderSerialize(HeaderError::BufferTooShort).into());
+        return Err(convert::<P, _>(ClientError::RequestHeaderSerialize(
+            HeaderError::BufferTooShort,
+        )));
     };
-    let body_len = write_body(body_buf)?;
-    let hedr_rqst = Header {
-        op: Operation::Request,
+    let body_len = match write_body(body_buf) {
+        Ok(len) => len,
+        Err(e) => return Err(convert::<P, _>(ClientError::RequestSerialize(e))),
+    };
+    let body = exchange_frame::<_, P>(
+        io,
         version,
         seqno,
         key,
-    };
-    let body = exchange_frame(io, &hedr_rqst, rqst_buf, body_len, resp_buf, max_resp_frame)?;
+        rqst_buf,
+        body_len,
+        resp_buf,
+        max_resp_frame,
+    )?;
 
     // `read_response_header` only accepts a response if the rest of its
     // header is the same as the request's. Building it here means that callers
     // that don't use it don't pay for passing it back.
     let hedr = Header {
         op: Operation::Response,
-        ..hedr_rqst
+        version,
+        seqno,
+        key,
     };
     Ok(RawResponse { hedr, body })
 }
@@ -531,46 +638,61 @@ where
 /// Writes the request header in front of a body of `body_len` bytes, sends the
 /// frame, checks the response header, and gives back the response body.
 ///
+/// The parts of the header are kept separate so that the compiler can remove
+/// the ones that are always the same, such as the version.
+///
 /// This is generic only over the [`Io`] and not over the [`Backend`], method or
 /// [`Storage`]. One copy is shared by all methods and interfaces of a client
 /// using the same `Io` type.
-fn exchange_frame<'resp, I>(
+#[allow(clippy::too_many_arguments)]
+fn exchange_frame<'resp, I, P>(
     io: &mut I,
-    hedr_rqst: &Header,
+    version: WireVersion,
+    seqno: u16,
+    key: Key,
     rqst_buf: &mut [u8],
     body_len: usize,
     resp_buf: &'resp mut [u8],
     max_resp_frame: Option<usize>,
-) -> Result<&'resp [u8], ClientIoError<I::Error>>
+) -> Result<&'resp [u8], P::Error>
 where
     I: Io + ?Sized,
+    P: ClientPolicy<I::Error>,
 {
-    hedr_rqst
-        .write_to(rqst_buf)
-        .map_err(ClientError::RequestHeaderSerialize)?;
+    let hedr_rqst = Header {
+        op: Operation::Request,
+        version,
+        seqno,
+        key,
+    };
+    if let Err(e) = hedr_rqst.write_to(rqst_buf) {
+        return Err(convert::<P, _>(ClientError::RequestHeaderSerialize(e)));
+    }
     // `body_len` always fits. Without the check, every client also needs the
     // code to panic if it doesn't.
     let used = HEADER_LEN
         .checked_add(body_len)
         .and_then(|len| rqst_buf.get(..len))
-        .ok_or(ClientError::RequestHeaderSerialize(
-            HeaderError::BufferTooShort,
-        ))?;
+        .ok_or_else(|| {
+            convert::<P, _>(ClientError::RequestHeaderSerialize(
+                HeaderError::BufferTooShort,
+            ))
+        })?;
 
     // Exchange...
-    let (hedr_resp, len) =
-        send_then_receive_reply(io, hedr_rqst, used, &mut *resp_buf, max_resp_frame)?;
+    let ((), len) = send_then_receive_reply::<_, P, _>(
+        io,
+        |frame| P::check_response(&hedr_rqst, frame),
+        used,
+        &mut *resp_buf,
+        max_resp_frame,
+    )?;
 
     // DESERIALIZE INCOMING
     let resp_buf: &'resp [u8] = resp_buf;
     let body = resp_buf
         .get(HEADER_LEN..len)
-        .ok_or(ClientError::ResponseOutsideBuffer)?;
-    if hedr_resp.op == Operation::ErrorResponse {
-        let err = take_body::<WireError>(body)?;
-        return Err(ClientError::Server(err).into());
-    }
-
+        .ok_or_else(|| convert::<P, _>(ClientError::ResponseOutsideBuffer))?;
     Ok(body)
 }
 
@@ -579,37 +701,37 @@ where
 // TODO: 8 is a guess
 const MAX_STALE_REPLIES: usize = 8;
 
-/// Sends `outgoing` then receives frames until one is the reply to `hedr_rqst`.
-/// Gives back the reply's header and length. The reply is at the start of
+/// Sends `outgoing` then receives frames until `check` accepts one.
+/// Gives back what `check` returned and the reply's length. The reply is at the start of
 /// `incoming`.
 ///
 /// If the `Io` can receive another frame, up to [`MAX_STALE_REPLIES`] replies
 /// to earlier requests (with another sequence number) are skipped. Each frame
-/// is checked with [`read_response_header`].
-pub(crate) fn send_then_receive_reply<I: Io + ?Sized>(
+/// is checked with `check`.
+pub(crate) fn send_then_receive_reply<I: Io + ?Sized, P: ClientPolicy<I::Error>, T>(
     io: &mut I,
-    hedr_rqst: &Header,
+    check: impl Fn(&[u8]) -> Result<T, ClientError>,
     outgoing: &[u8],
     incoming: &mut [u8],
     max_resp_frame: Option<usize>,
-) -> Result<(Header, usize), ClientIoError<I::Error>> {
+) -> Result<(T, usize), P::Error> {
     let mut len = io
         .send_then_receive_raw_frames(outgoing, incoming, max_resp_frame)
-        .map_err(ClientIoError::Io)?;
+        .map_err(|e| P::convert_error(ClientIoError::Io(e)))?;
     let mut skipped = 0;
     loop {
         let frame = incoming
             .get(..len)
-            .ok_or(ClientError::ResponseOutsideBuffer)?;
-        match read_response_header(hedr_rqst, frame) {
-            Ok((hedr, _body)) => return Ok((hedr, len)),
+            .ok_or_else(|| convert::<P, _>(ClientError::ResponseOutsideBuffer))?;
+        match check(frame) {
+            Ok(reply) => return Ok((reply, len)),
             Err(ClientError::ResponseBadSeqno) if skipped < MAX_STALE_REPLIES => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(convert::<P, _>(e)),
         }
         len = io
             .receive_raw_frame(incoming, max_resp_frame)
-            .map_err(ClientIoError::Io)?
-            .ok_or(ClientError::ResponseBadSeqno)?;
+            .map_err(|e| P::convert_error(ClientIoError::Io(e)))?
+            .ok_or_else(|| convert::<P, _>(ClientError::ResponseBadSeqno))?;
         skipped += 1;
     }
 }
@@ -647,7 +769,8 @@ pub(crate) fn read_response_header<'a>(
         let is_mismatch = hedr_resp.op == Operation::ErrorResponse
             && (hedr_resp.seqno == hedr_rqst.seqno || hedr_resp.seqno == 0)
             && WireError::key_for(version) == hedr_resp.key
-            && take_body::<WireError>(body).ok() == Some(WireError::SERVER_VERSION_MISMATCH);
+            && take_body::<WireError, StandardPolicy, ()>(body).ok()
+                == Some(WireError::SERVER_VERSION_MISMATCH);
         return Err(if is_mismatch {
             ClientError::ServerVersionMismatch(version)
         } else {
@@ -696,11 +819,17 @@ pub(crate) const fn method_max_resp_frame(info: &MethodInfo) -> Option<usize> {
 }
 
 /// Deserializes a response body, which must use all of `body`
-fn take_body<'de, T: serde::Deserialize<'de>>(body: &'de [u8]) -> Result<T, ClientError> {
-    let (body, rest) =
-        postcard::take_from_bytes::<T>(body).map_err(ClientError::ResponseBodyDeserialize)?;
-    if !rest.is_empty() {
-        return Err(ClientError::ResponseBodyTrailingBytes);
+fn take_body<'de, T: serde::Deserialize<'de>, P: ClientPolicy<E>, E>(
+    body: &'de [u8],
+) -> Result<T, P::Error> {
+    let mut de = postcard::Deserializer::from_bytes(body);
+    let body = match T::deserialize(&mut de) {
+        Ok(body) => body,
+        Err(e) => return Err(convert::<P, _>(ClientError::ResponseBodyDeserialize(e))),
+    };
+    match de.finalize() {
+        Ok([]) => Ok(body),
+        Ok(_) => Err(convert::<P, _>(ClientError::ResponseBodyTrailingBytes)),
+        Err(e) => Err(convert::<P, _>(ClientError::ResponseBodyDeserialize(e))),
     }
-    Ok(body)
 }

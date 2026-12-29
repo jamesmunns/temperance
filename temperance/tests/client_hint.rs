@@ -98,6 +98,7 @@ impl<I: Io> TestBackend<I> {
 impl<I: Io> Backend for TestBackend<I> {
     type Storage = Bufs;
     type Io = I;
+    type Policy = temperance::io::client::StandardPolicy;
 
     fn next_sequence_number(&mut self) -> u16 {
         0
