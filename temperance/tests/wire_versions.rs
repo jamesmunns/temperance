@@ -277,6 +277,7 @@ struct Client {
 impl Backend for Client {
     type Storage = Bufs;
     type Io = LoopIo;
+    type Policy = temperance::io::client::StandardPolicy;
 
     fn next_sequence_number(&mut self) -> u16 {
         42
@@ -468,6 +469,7 @@ fn other_version_response() {
     impl Backend for CannedClient {
         type Storage = Bufs;
         type Io = Canned;
+        type Policy = temperance::io::client::StandardPolicy;
         fn next_sequence_number(&mut self) -> u16 {
             42
         }

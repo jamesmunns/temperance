@@ -188,6 +188,7 @@
 //! # }
 //! # impl temperance::io::client::Backend for WireBackend {
 //! #     type Io = WireIo;
+//! #     type Policy = temperance::io::client::StandardPolicy;
 //! #     type Storage = WireStorage;
 //! #     fn next_sequence_number(&mut self) -> u16 { todo!() }
 //! #     fn parts(&mut self) -> (&mut WireStorage, &mut WireIo) { todo!() }

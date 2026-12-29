@@ -129,6 +129,7 @@ impl<S, F> Client<S, F> {
 impl<S: Storage, F: FnMut(&[u8]) -> Reply> client::Backend for Client<S, F> {
     type Storage = S;
     type Io = Loopback<F>;
+    type Policy = temperance::io::client::StandardPolicy;
 
     fn next_sequence_number(&mut self) -> u16 {
         self.seqno = self.seqno.wrapping_add(1);

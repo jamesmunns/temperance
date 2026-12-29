@@ -5,7 +5,7 @@ use crate::{
     ClientError, ClientIoError, RequestRaw,
     interface::MethodInfo,
     io::{
-        client::{self, method_max_resp_frame, send_then_receive_reply},
+        client::{self, StandardPolicy, method_max_resp_frame, send_then_receive_reply},
         server::ServerError,
     },
     wire::{HEADER_LEN, Header},
@@ -133,9 +133,9 @@ pub fn forward_one<'out, I: client::Io + ?Sized>(
         ..*rqst.hedr()
     };
     rqst.write_frame_seqno(link_hedr.seqno);
-    let res = send_then_receive_reply(
+    let res = send_then_receive_reply::<_, StandardPolicy, _>(
         &mut link.io,
-        &link_hedr,
+        |frame| client::read_response_header(&link_hedr, frame).map(|(hedr, _body)| hedr),
         rqst.frame(),
         out,
         limits.max_resp_frame,

@@ -353,7 +353,7 @@ macro_rules! interface {
                     fn $mthd<'rqst, 'resp>(&'resp mut self, rqst: &'rqst $rqst_ty)
                         -> Result<
                             $crate::Response<$resp_ty>,
-                            $crate::ClientIoError<<Self::Io as $crate::io::client::Io>::Error>
+                            $crate::io::client::BackendError<Self>
                         >
                     where
                         <methods::$mthd as $crate::interface::Method>::Request<'rqst>: $crate::__private::Serialize,

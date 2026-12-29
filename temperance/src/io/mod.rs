@@ -51,3 +51,12 @@ pub trait Storage {
     /// Returns the request and response buffers
     fn buffers(&mut self) -> StorageView<'_>;
 }
+
+/// Lets a short-lived backend borrow buffers that are kept somewhere else, such
+/// as in a `static`.
+impl<S: Storage + ?Sized> Storage for &mut S {
+    #[inline]
+    fn buffers(&mut self) -> StorageView<'_> {
+        S::buffers(self)
+    }
+}
