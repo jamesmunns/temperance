@@ -274,7 +274,7 @@ pub mod __private {
 /// [`FromMeta`](io::server::FromMeta) for more details and implementation.
 ///
 /// In most cases, you don't actually WANT to expose metadata to server impls,
-/// as this ends up coupling the server impl to a single interface. In some
+/// as this ends up coupling the server impl to a single transport. In some
 /// cases, this is desirable, for example if you want to filter certain methods
 /// to certain callers.
 #[derive(Debug, Clone, Copy)]
